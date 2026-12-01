@@ -1244,7 +1244,10 @@ export function createServer(settings: Settings = {}) {
     try{
       spooled=await spoolStream(stream,declared,mismatch);
       const bytes=spooled;
-      await transaction(db(),async client=>{
+      // Blob I/O takes seconds per file. Holding a pool connection (and the upload row lock) across it
+      // pinned one of the API's few connections per in-flight upload and stalled every other request,
+      // so the locked checks run in short transactions on either side of the Blob write.
+      const locked=async(client:PoolClient)=>{
         const currentProject=await project(client,user,id);
         const q=await client.query('SELECT * FROM bb_uploads WHERE owner_user_id=$1 AND project_id=$2 AND id=$3 FOR UPDATE',[user,id,uploadId]);const u=q.rows[0];if(!u)throw missing();
         if((await client.query('SELECT 1 FROM bb_material_role_copy_receipts WHERE owner_user_id=$1 AND project_id=$2 AND upload_id=$3',[user,id,uploadId])).rowCount)throw missing();
@@ -1254,28 +1257,41 @@ export function createServer(settings: Settings = {}) {
         if(new Date(u.expires_at).getTime()<Date.now())throw new Problem(422,'VALIDATION_FAILED','Upload expired');
         assertProspectusUploadFormat(currentProject.kind,u.role,u.filename,u.declared_media_type);
         if(bytes.byteSize!==Number(u.byte_size)||bytes.sha256!==u.sha256.trim())throw mismatch();
+        if(u.state==='received'&&(u.received_sha256?.trim()!==bytes.sha256||Number(u.received_bytes)!==bytes.byteSize))throw new Problem(503,'DATA_UNAVAILABLE','Stored upload receipt is inconsistent');
         const excepted=uploadInspectionExceptionMatches(uploadInspectionException,{
           ownerUserId:user,projectId:id,role:u.role,byteSize:bytes.byteSize,sha256:bytes.sha256,mediaType:u.declared_media_type
         });
         if(!excepted)await verifiedMediaFile(bytes.path,bytes.byteSize,u.declared_media_type);
-        if(u.state==='received'){
-          if(u.received_sha256?.trim()!==bytes.sha256||Number(u.received_bytes)!==bytes.byteSize)throw new Problem(503,'DATA_UNAVAILABLE','Stored upload receipt is inconsistent');
-          const stored=await readBlobToFile(blob(),u.object_key,null,MAX_BYTES).catch(error=>{if(error instanceof Problem)return null;throw error;});
-          if(stored===null||stored.byteSize!==bytes.byteSize||stored.sha256!==u.sha256.trim()){
-            await putBlobFile(blob(),u.object_key,bytes.path,u.declared_media_type);
-            const restored=await readBlobToFile(blob(),u.object_key,null,MAX_BYTES);
-            if(!restored||restored.byteSize!==bytes.byteSize||restored.sha256!==u.sha256.trim())throw new Problem(503,'DATA_UNAVAILABLE','Upload bytes could not be restored');
-          }
-          return;
+        return {u,excepted};
+      };
+      const {u}=await transaction(db(),locked);
+      // The object key belongs to this upload alone and the bytes match its declared hash, so a
+      // concurrent retry of the same upload can only write identical content.
+      if(u.state==='received'){
+        const stored=await readBlobToFile(blob(),u.object_key,null,MAX_BYTES).catch(error=>{if(error instanceof Problem)return null;throw error;});
+        if(stored===null||stored.byteSize!==bytes.byteSize||stored.sha256!==u.sha256.trim()){
+          await putBlobFile(blob(),u.object_key,bytes.path,u.declared_media_type);
+          const restored=await readBlobToFile(blob(),u.object_key,null,MAX_BYTES);
+          if(!restored||restored.byteSize!==bytes.byteSize||restored.sha256!==u.sha256.trim())throw new Problem(503,'DATA_UNAVAILABLE','Upload bytes could not be restored');
         }
-        // The upload row lock is shared with completion and orphan cleanup. Keep it until Blob and DB state agree.
-        await putBlobFile(blob(),u.object_key,bytes.path,u.declared_media_type);
-        const updated=await client.query("UPDATE bb_uploads SET state='received',received_sha256=$4,received_bytes=$5 WHERE owner_user_id=$1 AND project_id=$2 AND id=$3 AND state='uploading'",[user,id,uploadId,bytes.sha256,bytes.byteSize]);
-        if(updated.rowCount!==1)throw new Problem(503,'DATA_UNAVAILABLE','Upload state changed before bytes were recorded');
-        await client.query('INSERT INTO bb_outbox(id,owner_user_id,aggregate_type,aggregate_id,event_type,payload) VALUES($1,$2,$3,$4,$5,$6)',[uid(),user,'upload',uploadId,'upload.received',{project_id:id,byte_size:bytes.byteSize}]);
-        await recordOperation(client,{owner:user,projectId:id,requestId:request.id,traceId:request.id,kind:'material_upload_bytes',status:'submitted'});
-        if(excepted)await recordOperation(client,{owner:user,projectId:id,requestId:request.id,traceId:request.id,kind:'material_upload_exception_bytes',status:'submitted'});
-      });
+      }else await putBlobFile(blob(),u.object_key,bytes.path,u.declared_media_type);
+      try{
+        await transaction(db(),async client=>{
+          const {u:current,excepted}=await locked(client);
+          if(current.object_key!==u.object_key)throw new Problem(503,'DATA_UNAVAILABLE','Upload state changed before bytes were recorded');
+          if(current.state==='received')return;
+          const updated=await client.query("UPDATE bb_uploads SET state='received',received_sha256=$4,received_bytes=$5 WHERE owner_user_id=$1 AND project_id=$2 AND id=$3 AND state='uploading'",[user,id,uploadId,bytes.sha256,bytes.byteSize]);
+          if(updated.rowCount!==1)throw new Problem(503,'DATA_UNAVAILABLE','Upload state changed before bytes were recorded');
+          await client.query('INSERT INTO bb_outbox(id,owner_user_id,aggregate_type,aggregate_id,event_type,payload) VALUES($1,$2,$3,$4,$5,$6)',[uid(),user,'upload',uploadId,'upload.received',{project_id:id,byte_size:bytes.byteSize}]);
+          await recordOperation(client,{owner:user,projectId:id,requestId:request.id,traceId:request.id,kind:'material_upload_bytes',status:'submitted'});
+          if(excepted)await recordOperation(client,{owner:user,projectId:id,requestId:request.id,traceId:request.id,kind:'material_upload_exception_bytes',status:'submitted'});
+        });
+      }catch(error){
+        // Orphan cleanup may have claimed the upload while its bytes were being written; never leave them behind.
+        const state=(await db().query('SELECT state FROM bb_uploads WHERE owner_user_id=$1 AND project_id=$2 AND id=$3',[user,id,uploadId]).catch(()=>null))?.rows[0]?.state;
+        if(state==='deleting'||state==='purged')await blob().delete(u.object_key).catch(()=>{});
+        throw error;
+      }
     }catch(error){
       if(error instanceof Problem&&error.uploadReason){
         const evidence={event:'material_upload_inspection_rejected',error_id:request.id,code:error.code,reason:error.uploadReason,...(error.uploadDetail?{detail:error.uploadDetail}:{}),project_id:id,upload_id:uploadId};
