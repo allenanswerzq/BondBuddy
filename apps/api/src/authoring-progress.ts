@@ -1,7 +1,7 @@
 import type {Pool, PoolClient} from 'pg';
 import type {AuthoringProgress,BillingWireDto} from '@bondbuddy/contracts';
 import {encodeBillingDto,serializeInt64} from '@bondbuddy/contracts';
-import {date} from './data.js';
+import {date,preparedQuery} from './data.js';
 import {creditBalanceExact} from './billing.js';
 import {debitAuthoringCredits,DYNAMIC_AUTHORING_POLICY} from './authoring-credit-debit.js';
 
@@ -56,7 +56,7 @@ export async function syncAuthoringProgress(c:PoolClient,r:any,next?:{state:stri
     [r.id,active,work,serializeInt64(debit?.charged??amount),running?j.lease_until:null,m.sampled_at]);
 }
 export async function readAuthoringProgress(db:Pool|PoolClient,owner:string,runId:string):Promise<BillingWireDto<AuthoringProgress,'authoringProgress'>|undefined>{
-  const row=(await db.query(`SELECT r.state,j.state AS job_state,j.created_at AS queued_at,j.user_pause_requested,j.credit_pause_requested,
+  const row=(await preparedQuery(db,`SELECT r.state,j.state AS job_state,j.created_at AS queued_at,j.user_pause_requested,j.credit_pause_requested,
     m.active_ms,m.work_bps,m.accrued_points,m.clock_at,m.lease_until,m.last_activity_at,
     c.billing_policy,c.points,c.state AS charge_state,c.charged_points,clock_timestamp() AS sampled_at,
     (r.state='running' AND j.state='running' AND j.lease_until>clock_timestamp()

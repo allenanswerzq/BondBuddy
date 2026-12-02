@@ -1,7 +1,7 @@
 import type {Pool,PoolClient} from 'pg';
 import {AUTOMATIC_PRICE_VERSION,PREVIOUS_AUTOMATIC_PRICE_VERSION,LEGACY_AUTOMATIC_PRICE_VERSION,AUTOMATIC_TASK_TARIFF,automaticTaskTariff,isAutomaticPriceVersion,safeBillingNumber,
   type AutomaticPriceVersion,type AutomaticTaskTariff,type AutomaticTaskSku} from '@bondbuddy/contracts';
-import {Problem} from './data.js';
+import {preparedQuery,Problem} from './data.js';
 type Db=Pool|PoolClient;
 const unavailable=()=>new Problem(503,'BILLING_NOT_READY','任务价格版本未发布或不可用，请稍后重试。');
 export async function currentAutomaticPriceVersion(db:Db):Promise<AutomaticPriceVersion>{
@@ -12,7 +12,7 @@ export async function currentAutomaticPriceVersion(db:Db):Promise<AutomaticPrice
 }
 /** The persisted tariff survives process restarts; old contracts may load an older published version. */
 export async function loadAutomaticTaskTariff(db:Db,version:AutomaticPriceVersion):Promise<AutomaticTaskTariff>{
-  const row=(await db.query(`SELECT p.id,d.rows,d.state FROM bb_credit_price_versions p LEFT JOIN bb_billing_price_drafts d ON d.id=p.id
+  const row=(await preparedQuery(db,`SELECT p.id,d.rows,d.state FROM bb_credit_price_versions p LEFT JOIN bb_billing_price_drafts d ON d.id=p.id
     WHERE p.id=$1 AND p.pricing_mode='outcome_cny_v1' AND p.effective_at<=now()`,[version])).rows[0];
   if(!row)throw unavailable();
   if(version===AUTOMATIC_PRICE_VERSION||version===PREVIOUS_AUTOMATIC_PRICE_VERSION||version===LEGACY_AUTOMATIC_PRICE_VERSION)return automaticTaskTariff(version);

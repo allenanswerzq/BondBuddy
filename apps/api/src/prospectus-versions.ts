@@ -2,7 +2,7 @@ import { importProspectusMaterial } from './prospectus-import.js';
 import type { Pool, PoolClient } from 'pg';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { schemas, type ProspectusVersions } from '@bondbuddy/contracts';
-import { project, transaction, uid, digest, conflict, missing, Problem, date, readBlobToFile, type PrivateBlobs } from './data.js';
+import { project, transaction, uid, digest, conflict, missing, Problem, date, preparedQuery, readBlobToFile, type PrivateBlobs } from './data.js';
 
 // Used both for the displayed action and the locked deletion check. Material IDs
 // are owner-unique; inspect nested pins too (M4 and file operations are cross-project).
@@ -32,7 +32,7 @@ export async function assertProspectusRemovable(c:PoolClient,owner:string,id:str
 export async function prospectusVersions(db: Pool | PoolClient, owner: string, id: string): Promise<ProspectusVersions> {
   const p=await project(db, owner, id);
   const selection = (await db.query('SELECT * FROM bb_prospectus_selection WHERE owner_user_id=$1 AND project_id=$2', [owner,id])).rows[0];
-  const versions = (await db.query(`SELECT v.*,${deletionReason} AS delete_block_reason FROM bb_prospectus_versions v
+  const versions = (await preparedQuery(db, `SELECT v.*,${deletionReason} AS delete_block_reason FROM bb_prospectus_versions v
     WHERE v.owner_user_id=$1 AND v.project_id=$2 AND (v.material_id IS NULL OR EXISTS(
       SELECT 1 FROM bb_material_versions m WHERE m.owner_user_id=v.owner_user_id AND m.id=v.material_id
         AND m.version=v.material_version AND m.deleted_at IS NULL)) ORDER BY v.sequence DESC`, [owner,id])).rows;

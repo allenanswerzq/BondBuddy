@@ -3,7 +3,7 @@ import * as argon2 from 'argon2';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { AGREEMENT_SUMMARY_PATH, AGREEMENT_TITLE, CLOSURE_RETAINED_RECORDS, RUN_STATES, schemas } from '@bondbuddy/contracts';
-import { date, digest, missing, Problem, transaction, uid, unavailable } from './data.js';
+import { date, digest, missing, preparedQuery, Problem, transaction, uid, unavailable } from './data.js';
 import { recordOperation } from './observability.js';
 
 export type AuthConfig = { pool: Pool; allowedOrigin?: string; termsVersion?: string; supportContact?: string };
@@ -89,7 +89,7 @@ function issueCookies(reply: FastifyReply, access: string, refresh: string, csrf
 export async function principal(request: FastifyRequest, config: AuthConfig) {
   const token=cookies(request).bb_session;
   if(!token) return null;
-  const q=await config.pool.query("SELECT s.id,s.user_id,s.csrf_hash FROM bb_auth_sessions s JOIN bb_users u ON u.id=s.user_id WHERE s.access_hash=$1 AND s.access_expires_at>now() AND s.refresh_expires_at>now() AND s.revoked_at IS NULL AND u.status='active'",[digest(token)]);
+  const q=await preparedQuery(config.pool,"SELECT s.id,s.user_id,s.csrf_hash FROM bb_auth_sessions s JOIN bb_users u ON u.id=s.user_id WHERE s.access_hash=$1 AND s.access_expires_at>now() AND s.refresh_expires_at>now() AND s.revoked_at IS NULL AND u.status='active'",[digest(token)]);
   const row=q.rows[0]; if(!row)return null;
   let csrfVerified=false;
   if(!['GET','HEAD','OPTIONS'].includes(request.method)) {

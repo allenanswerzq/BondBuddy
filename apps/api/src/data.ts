@@ -4,7 +4,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import { Transform, Writable, type Readable } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
 import { BLOB_RANGE_MIN_BYTES, BlobRangeReadError, readBlobRangesToFile } from './blob-range-reader.js';
-import { Pool, type PoolClient } from 'pg';
+import { Pool, type PoolClient, type QueryResult, type QueryResultRow } from 'pg';
 import { BlobServiceClient, BlobSASPermissions, SASProtocol, type BlobItem } from '@azure/storage-blob';
 import { UPLOAD_BYTES_PENDING_FIELD_ERROR, PROSPECTUS_DOCX_ONLY_FIELD_ERROR, isMarketOffering, emptyUpdateDetails, isUploadInspectionPublicReason, TRIAL_LIMIT_KINDS, TRIAL_LIMIT_ERROR_FIELD, PROSPECTUS_SELECTION_REQUIRED_FIELD_ERROR, SOURCE_PROSPECTUS_REQUIRED_FIELD_ERROR, AUDIT_REPORT_REQUIRED_FIELD_ERROR, PROSPECTUS_SELECTION_REQUIRED_MESSAGE, type TrialLimitKind, type Market, type Offering, type M4InputIssue } from '@bondbuddy/contracts';
 import { inspectMaterialUpload, inspectMaterialUploadFile, inspectMaterialUploadFileDetailed } from './original-material-upload.js';
@@ -13,6 +13,25 @@ import { UploadSafetyError, type UploadInspectionResult, type UploadRejectionRea
 export const uid = () => randomUUID();
 export const digest = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 export const canonical = (value: unknown): string => JSON.stringify(value);
+// Hot read paths send large constant SQL. Unnamed statements are planned again on
+// every call, and planning dominated PostgreSQL CPU under load. A named statement
+// keeps its plan per connection. Pass constant SQL only: every distinct text is
+// prepared on each pooled connection.
+const preparedNames = new Map<string, string | null>();
+export async function preparedQuery<R extends QueryResultRow = any>(db: Pool | PoolClient, text: string, values: unknown[]): Promise<QueryResult<R>> {
+  let name = preparedNames.get(text);
+  if (name === undefined) { name = 'bb_' + digest(text).slice(0, 32); preparedNames.set(text, name); }
+  if (name === null) return db.query<R>(text, values);
+  try { return await db.query<R>({ name, text, values }); }
+  catch (error) {
+    // A migration changed a row shape under a cached plan (for example SELECT r.* after
+    // an added column). Use unnamed execution for this text until the process restarts.
+    if ((error as { code?: string }).code !== '0A000' || !/cached plan must not change result type/.test(String((error as Error).message))) throw error;
+    preparedNames.set(text, null);
+    if (!('totalCount' in db)) throw error; // a client's transaction is already aborted
+    return db.query<R>(text, values);
+  }
+}
 // Longer than any contract-valid key, so the encoded namespace cannot alias a legacy raw key.
 const encodedExecutionKeyPrefix=`${'~'.repeat(129)}v2:`;
 // Outside the public 128-character key space. A controlled automatic test run
@@ -112,7 +131,7 @@ export async function project(pool: Pool | PoolClient, owner: string, id: string
   // Project identity keys are immutable. Serialize state/input writers without
   // blocking sibling metadata foreign-key KEY SHARE locks (or upgrading two
   // already-held KEY SHARE locks into a delivery/admission deadlock).
-  const result = await pool.query(`SELECT p.*,i.input_hash,(SELECT w.source_project_id FROM bb_update_workspaces w WHERE w.owner_user_id=p.owner_user_id AND w.update_project_id=p.id) AS source_project_id FROM bb_projects p LEFT JOIN bb_input_revisions i ON i.project_id=p.id AND i.revision=p.latest_input_revision WHERE p.owner_user_id=$1 AND p.id=$2 AND p.deleted_at IS NULL ${lock ? 'FOR NO KEY UPDATE OF p' : ''}`, [owner,id]);
+  const result = await preparedQuery(pool, `SELECT p.*,i.input_hash,(SELECT w.source_project_id FROM bb_update_workspaces w WHERE w.owner_user_id=p.owner_user_id AND w.update_project_id=p.id) AS source_project_id FROM bb_projects p LEFT JOIN bb_input_revisions i ON i.project_id=p.id AND i.revision=p.latest_input_revision WHERE p.owner_user_id=$1 AND p.id=$2 AND p.deleted_at IS NULL ${lock ? 'FOR NO KEY UPDATE OF p' : ''}`, [owner,id]);
   if (!result.rows[0]) throw missing();
   return result.rows[0];
 }
@@ -132,7 +151,7 @@ export async function assertCanonicalBusinessRunIdle(client:PoolClient,owner:str
 }
 export async function run(pool: Pool | PoolClient, owner: string, id: string, lock = false) {
   // Runs of a deleted project are owner-safe 404, like the project itself.
-  const result = await pool.query(`SELECT r.* FROM bb_runs r JOIN bb_projects p ON p.owner_user_id=r.owner_user_id AND p.id=r.project_id
+  const result = await preparedQuery(pool, `SELECT r.* FROM bb_runs r JOIN bb_projects p ON p.owner_user_id=r.owner_user_id AND p.id=r.project_id
     WHERE r.owner_user_id=$1 AND r.id=$2 AND p.deleted_at IS NULL ${lock ? 'FOR UPDATE OF r' : ''}`, [owner,id]);
   if (!result.rows[0]) throw missing();
   return result.rows[0];

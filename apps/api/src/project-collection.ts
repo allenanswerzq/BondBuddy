@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { schemas, PROJECT_TASK_COUNTS_CAPABILITY } from '@bondbuddy/contracts';
 import type { Static } from '@sinclair/typebox';
-import { date, project, Problem } from './data.js';
+import { date, preparedQuery, project, Problem } from './data.js';
 import { artifactDownloadName, artifactNameColumns, artifactNameJoins } from './artifact-filename.js';
 
 // Each member must independently belong to this owner. Hidden assistant topics never
@@ -128,7 +128,7 @@ export function registerProjectCollection(app:FastifyInstance,db:()=>Pool,owner:
       cursor=c;
     }catch{throw new Problem(422,'VALIDATION_FAILED','Invalid task cursor');}
     const limit=Number(q.limit??20);
-    const rows=(await db().query(`WITH members AS(${scope}),tasks AS(${collectionTasksSql})
+    const rows=(await preparedQuery(db(),`WITH members AS(${scope}),tasks AS(${collectionTasksSql})
       SELECT *,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time FROM tasks
       WHERE ($3::timestamptz IS NULL OR (created_at,id)<($3::timestamptz,$4::text))
       ORDER BY created_at DESC,id DESC LIMIT $5`,[user,id,cursor?.time??null,cursor?.id??null,limit+1])).rows;
@@ -138,10 +138,10 @@ export function registerProjectCollection(app:FastifyInstance,db:()=>Pool,owner:
   });
   app.get('/api/v1/projects/:project_id/files',{schema:{response:{200:schemas.ProjectFilesResponse}}},async request=>{
     const user=await owner(request),id=(request.params as {project_id:string}).project_id,scope=await collectionScope(db(),user,id);
-    const rows=(await db().query(`WITH members AS(${scope}),files AS(${collectionFilesSql})
+    const rows=(await preparedQuery(db(),`WITH members AS(${scope}),files AS(${collectionFilesSql})
       SELECT *,row_number() OVER(PARTITION BY file_key ORDER BY created_at DESC,file_id DESC,version DESC)=1 AS latest,
       count(*) OVER(PARTITION BY file_key)::int AS version_count FROM files ORDER BY created_at DESC,file_id DESC,version DESC`,[user,id])).rows;
-    const currentFiles=(await db().query('SELECT f.id,v.sequence FROM bb_project_files f JOIN bb_project_file_versions v ON v.owner_user_id=f.owner_user_id AND v.id=f.latest_version_id WHERE f.owner_user_id=$1 AND f.project_id=$2',[user,id])).rows;
+    const currentFiles=(await preparedQuery(db(),'SELECT f.id,v.sequence FROM bb_project_files f JOIN bb_project_file_versions v ON v.owner_user_id=f.owner_user_id AND v.id=f.latest_version_id WHERE f.owner_user_id=$1 AND f.project_id=$2',[user,id])).rows;
     for(const row of rows)if(row.file_key.startsWith('project-file:'))row.latest=currentFiles.some(f=>'project-file:'+f.id===row.file_key&&f.sequence===row.display_version);
     return {project_id:id,items:rows.map(({naming,...row})=>({...row,sha256:row.sha256.trim(),created_at:date(row.created_at),...(naming?artifactDownloadName(naming):{})}))};
   });

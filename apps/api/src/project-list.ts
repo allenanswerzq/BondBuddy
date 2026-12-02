@@ -1,7 +1,7 @@
 import type { Static } from '@sinclair/typebox';
 import type { schemas } from '@bondbuddy/contracts';
 import type { Pool } from 'pg';
-import { date, Problem, project, projectDto, transaction, uid } from './data.js';
+import { date, preparedQuery, Problem, project, projectDto, transaction, uid } from './data.js';
 import { recordOperation } from './observability.js';
 import { memberProjectsSql, collectionTasksSql, collectionFilesSql, activeTaskSql, terminalTaskSql, taskDto } from './project-collection.js';
 
@@ -22,7 +22,23 @@ export async function listProjects(pool: Pool, owner: string, query: Query, task
   const limit = Number(query.limit ?? 50);
   // Literal substring matching: %, _ and backslash in an issuer/name are not wildcards.
   const search = query.q?.trim() || null;
-  const rows = await pool.query(`WITH owned AS (
+  // Only the filters in use go into the SQL. Generic '$n IS NULL OR ...' predicates made PostgreSQL
+  // build a fresh custom plan on every call (planning cost more than execution for this statement).
+  // Each filter combination is a fixed text, so its prepared plan can be reused on every connection.
+  const values: unknown[] = [owner];
+  const param = (value: unknown, type: string) => { values.push(value); return '$'+values.length+'::'+type; };
+  const searchParam = search === null ? null : param(search, 'text');
+  const where = [
+    searchParam ? `AND (strpos(lower(p.name),lower(${searchParam}))>0 OR strpos(lower(coalesce(p.issuer_name,'')),lower(${searchParam}))>0)` : '',
+    query.kind ? `AND p.kind=${param(query.kind, 'text')}` : '',
+    query.archive === 'all' ? '' : query.archive === 'archived' ? 'AND p.archived_at IS NOT NULL' : 'AND p.archived_at IS NULL',
+  ].filter(Boolean).join('\n      ');
+  const outer = [
+    query.status ? `coalesce(latest->>'state','draft')=${param(query.status, 'text')}` : '',
+    boundary ? `(activity_at,id)<(${param(boundary.time, 'timestamptz')},${param(boundary.id, 'text')})` : '',
+  ].filter(Boolean);
+  const limitParam = param(limit+1, 'int');
+  const rows = await preparedQuery(pool, `WITH owned AS (
     SELECT p.*, w.update_project_id, EXISTS(SELECT 1 FROM bb_material_versions m WHERE m.owner_user_id=p.owner_user_id AND m.project_id IN(p.id,w.update_project_id) AND m.role='historical' AND m.deleted_at IS NULL) OR EXISTS(SELECT 1 FROM bb_prospectus_versions v WHERE v.owner_user_id=p.owner_user_id AND v.project_id IN(p.id,w.update_project_id) AND v.origin='generated') AS has_prospectus, r.id AS run_id, r.state AS run_state, r.updated_at AS run_updated_at,
       GREATEST(p.updated_at,r.updated_at,up.updated_at,summary.activity_at,files.activity_at) AS activity_at,
       summary.active,summary.attention,summary.completed,summary.total,summary.latest,summary.recent_result,files.file_count,
@@ -62,14 +78,10 @@ export async function listProjects(pool: Pool, owner: string, query: Query, task
       AND NOT EXISTS(SELECT 1 FROM bb_m4_topics child JOIN bb_projects source ON source.owner_user_id=child.owner_user_id AND source.id=child.source_project_id AND source.deleted_at IS NULL
         WHERE child.owner_user_id=p.owner_user_id AND child.project_id=p.id AND child.surface<>'assistant')
       AND NOT (p.kind='qa' AND EXISTS(SELECT 1 FROM bb_m4_topics t WHERE t.project_id=p.id AND t.surface='assistant'))
-      AND ($2::text IS NULL OR strpos(lower(p.name),lower($2))>0 OR strpos(lower(coalesce(p.issuer_name,'')),lower($2))>0)
-      AND ($3::text IS NULL OR p.kind=$3)
-      AND ($4::text='all' OR (p.archived_at IS NOT NULL)=($4='archived'))
+      ${where}
   ) SELECT *,to_char(activity_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time
-    FROM owned WHERE ($5::text IS NULL OR coalesce(latest->>'state','draft')=$5)
-      AND ($6::timestamptz IS NULL OR (activity_at,id)<($6::timestamptz,$7::text))
-    ORDER BY activity_at DESC,id DESC LIMIT $8`,
-  [owner,search,query.kind ?? null,query.archive ?? 'active',query.status ?? null,boundary?.time ?? null,boundary?.id ?? null,limit+1]);
+    FROM owned${outer.length ? ' WHERE '+outer.join(' AND ') : ''}
+    ORDER BY activity_at DESC,id DESC LIMIT ${limitParam}`, values);
   const page = rows.rows.slice(0,limit);
   const last = page.at(-1);
   return {

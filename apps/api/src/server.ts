@@ -20,7 +20,7 @@ import { registerProjectFileConsistency } from './project-file-consistency.js';
 import { assertProspectusUploadFormat } from './prospectus-upload.js';
 import { registerProspectusRoutes, registerUploadedProspectus, prospectusVersions, assertProspectusRemovable, reselectAfterProspectusRemoval } from './prospectus-versions.js';
 import { requiresProspectusSelection } from '@bondbuddy/contracts';
-import { prospectusSelectionRequired } from './data.js';
+import { preparedQuery, prospectusSelectionRequired } from './data.js';
 import { registerUpdateWorkspace } from './update-workspace.js';
 import { registerReviewEditor } from './review-editor.js';
 import { listArtifactHistory } from './artifact-history.js';
@@ -1367,7 +1367,7 @@ export function createServer(settings: Settings = {}) {
     await project(db(),user,id);
     const query=request.query as {after?:string;limit?:string};
     const after=projectEventCursor(query.after),limit=projectEventPageSize(query.limit);
-    const result=await db().query(`
+    const result=await preparedQuery(db(),`
       SELECT e.id,e.trace_id,e.project_id,e.seq,e.occurred_at,e.type,e.payload
         FROM bb_project_events e
        WHERE e.owner_user_id=$1 AND e.project_id=$2 AND e.seq>$3
@@ -1391,7 +1391,7 @@ export function createServer(settings: Settings = {}) {
     const progress=await readAuthoringProgress(db(),user,r.id);
     if(!r.reservation_id)return {quote:null,state:null,...(progress?{progress}:{})};
     // Published scope expiry is immutable; retain the accepted terms even after the scope closes.
-    const row=(await db().query(`SELECT q.*,r.state AS charge_state,s.expires_at AS scope_expires_at
+    const row=(await preparedQuery(db(),`SELECT q.*,r.state AS charge_state,s.expires_at AS scope_expires_at
       FROM bb_credit_reservations r JOIN bb_credit_quotes q ON q.id=r.quote_id AND q.owner_user_id=r.owner_user_id
       LEFT JOIN bb_scope_quotations s ON s.owner_user_id=q.owner_user_id AND s.project_id=q.project_id AND s.id=q.scope_quote_id
       WHERE r.owner_user_id=$1 AND r.id=$2`,[user,r.reservation_id])).rows[0];
@@ -1614,7 +1614,7 @@ export function createServer(settings: Settings = {}) {
   app.get('/api/v1/runs/:run_id/events',async request=>{
     const user=await owner(request),id=param(request,'run_id');assertTestChannelReadable((await run(db(),user,id)).channel);
     const after=Number((request.query as {after?:string}).after??0);if(!Number.isSafeInteger(after)||after<0)throw new Problem(422,'VALIDATION_FAILED','Invalid cursor');
-    const q=await db().query('SELECT * FROM bb_run_events WHERE owner_user_id=$1 AND run_id=$2 AND seq>$3 ORDER BY seq LIMIT 100',[user,id,after]);
+    const q=await preparedQuery(db(),'SELECT * FROM bb_run_events WHERE owner_user_id=$1 AND run_id=$2 AND seq>$3 ORDER BY seq LIMIT 100',[user,id,after]);
     const items=q.rows.map(e=>({event_id:e.id,schema_version:1,trace_id:e.trace_id,run_id:e.run_id,seq:e.seq,occurred_at:date(e.occurred_at),stage:e.stage,type:e.type,state:e.state,payload:runEventPayloadDto(e.payload)}));
     return {items,next_cursor:items.length?items.at(-1)!.seq:after};
   });
