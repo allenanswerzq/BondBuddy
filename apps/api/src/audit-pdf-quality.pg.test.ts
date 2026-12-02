@@ -137,5 +137,20 @@ test('audit PDF gate: actual upload, isolated inspection, no-charge rejection, r
       const copied=await ok('POST','/api/v1/projects/'+review.project_id+'/update-workspace',{});
       assert.equal((await pool.query('SELECT parser_version FROM bb_jobs WHERE project_id=$1',[copied.update_project_id])).rows[0].parser_version,PDF_QUALITY_VERSION);
     });
+    await t.test('polling an existing inspection is a read that does not queue behind project or job row locks',async()=>{
+      const m=await upload(id,rasterPdf(200,'poll-lock')),route=path+'/materials/'+m.material_id+'/pdf-quality';
+      const first=await ok('POST',route,{});
+      const locker=await pool.connect();
+      try{
+        await locker.query('BEGIN');
+        await locker.query('SELECT 1 FROM bb_projects WHERE id=$1 FOR UPDATE',[id]);
+        await locker.query('SELECT 1 FROM bb_jobs WHERE id=$1 FOR UPDATE',[first.job_id]);
+        const blocked=Symbol('blocked');
+        const view=await Promise.race([ok('POST',route,{}),new Promise(resolve=>setTimeout(()=>resolve(blocked),3000))]);
+        assert.notEqual(view,blocked,'a poll must not wait for a writer holding the project or job row');
+        assert.equal((view as {job_id:string}).job_id,first.job_id);
+      }finally{await locker.query('ROLLBACK');locker.release();}
+      assert.equal((await pool.query('SELECT count(*)::int n FROM bb_jobs WHERE material_id=$1',[m.material_id])).rows[0].n,1,'polls never enqueue a second inspection');
+    });
   }finally{await app.close();await pool.end();await BlobServiceClient.fromConnectionString(storage!).getContainerClient(container).deleteIfExists();}
 });

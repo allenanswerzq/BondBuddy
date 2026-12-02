@@ -315,22 +315,31 @@ export async function readMaterialParseJobEvents(pool: Pool, owner: string, jobI
 export { currentJob as currentMaterialParseJob };
 
 
+const AUDIT_PDF_QUALITY_JOB_LOOKUP = "FROM bb_jobs WHERE owner_user_id=$1 AND project_id=$2 AND material_id=$3 AND material_version=$4 AND material_sha256=$5 AND job_type='parse' AND subtype='material_parse' AND split_part(parser_version, ':retry:', 1)=ANY($6::text[]) ORDER BY created_at DESC,id DESC LIMIT 1";
+
 /** Dedicated inspection version avoids trusting v1's rounding and never starts OCR. */
 export async function enqueueAuditPdfQuality(client: PoolClient, input: {
   owner: string; projectId: string; materialId: string; materialVersion: number; sha256: string; traceId: string;
 }) {
   const existing = (await client.query(
-    "SELECT id FROM bb_jobs WHERE owner_user_id=$1 AND project_id=$2 AND material_id=$3 AND material_version=$4 AND material_sha256=$5 AND job_type='parse' AND subtype='material_parse' AND split_part(parser_version, ':retry:', 1)=ANY($6::text[]) ORDER BY created_at DESC,id DESC LIMIT 1",
+    'SELECT id ' + AUDIT_PDF_QUALITY_JOB_LOOKUP,
     [input.owner,input.projectId,input.materialId,input.materialVersion,input.sha256,PDF_QUALITY_JOB_VERSIONS])).rows[0];
   return existing ? {jobId: existing.id as string, created: false} : enqueueMaterialParse(client, {...input, parserVersion: PDF_QUALITY_VERSION});
 }
 
 /** POST is idempotent and owner-scoped. Explicit retry only restarts an inconclusive final inspection. */
 export async function requestAuditPdfQuality(pool: Pool, owner: string, projectId: string, materialId: string, retry = false) {
+  if (!retry) {
+    // The web client polls this every few seconds per audit PDF while parsing is queued. Once the
+    // inspection job exists the answer is a plain read, so polls take no project or job row lock
+    // and no longer queue behind each other, the parse worker or project edits.
+    const observed = await readAuditPdfQualityJob(pool, owner, projectId, materialId);
+    if (observed) return observed;
+  }
   return transaction(pool, async client => {
     const p = await project(client, owner, projectId, true);
     const m = await material(client, owner, projectId, materialId);
-    if (p.kind !== 'update' || !isAuditPdf(m)) throw new Problem(422, 'VALIDATION_FAILED', '此检查仅适用于募集书更新中的审计 PDF。');
+    assertAuditPdfQualityTarget(p, m);
     const {jobId} = await enqueueAuditPdfQuality(client, {owner, projectId, materialId, materialVersion: m.version, sha256: m.sha256.trim(), traceId: uid()});
     const job = (await client.query('SELECT * FROM bb_jobs WHERE id=$1 AND owner_user_id=$2 FOR UPDATE', [jobId, owner])).rows[0];
     const state = auditPdfQualityState(job.checkpoint?.stages?.[PDF_QUALITY_STAGE]);
@@ -343,4 +352,17 @@ export async function requestAuditPdfQuality(pool: Pool, owner: string, projectI
     }
     return job;
   });
+}
+
+function assertAuditPdfQualityTarget(p: { kind: string }, m: Parameters<typeof isAuditPdf>[0]) {
+  if (p.kind !== 'update' || !isAuditPdf(m)) throw new Problem(422, 'VALIDATION_FAILED', '此检查仅适用于募集书更新中的审计 PDF。');
+}
+
+/** Lock-free view of the current inspection job, or null when none has been enqueued yet. */
+async function readAuditPdfQualityJob(pool: Pool, owner: string, projectId: string, materialId: string) {
+  const p = await project(pool, owner, projectId);
+  const m = await material(pool, owner, projectId, materialId);
+  assertAuditPdfQualityTarget(p, m);
+  return (await pool.query('SELECT * ' + AUDIT_PDF_QUALITY_JOB_LOOKUP,
+    [owner, projectId, materialId, m.version, m.sha256.trim(), PDF_QUALITY_JOB_VERSIONS])).rows[0] ?? null;
 }
