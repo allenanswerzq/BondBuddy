@@ -124,6 +124,51 @@ for (const scenario of ['native-nonzero', 'stream-broken'] as const) test(`an un
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
 
+
+test('a candidate of a run its owner cancelled is deleted instead of blocking the worker', async () => {
+  const f = await fixture('timeout', false), controller = new AbortController();
+  let checks = 0;
+  try {
+    const result = await runContainedModelCall({ ...f.input, signal: controller.signal,
+      fileWorkspace: { ...f.input.fileWorkspace!, abandoned: async () => { checks++; return true; } },
+      onEvent: event => { if (event.type === 'item.started') controller.abort(new Error('synthetic user cancellation')); }
+    }, f.journal, { ...f.config, authoring_timeout_ms: 10_000 });
+    assert.equal(result.error_code, 'MODEL_CANCELLED', 'the provider outcome is unchanged');
+    assert.equal(result.status, 'needs_reconcile');
+    assert.equal(checks, 1);
+    assert.equal(f.journal.results.size, 0);
+    assert.deepEqual(await readdir(f.root), []);
+    assert.equal(await createFileWorkspaceRetention(f.root).pendingCount(), 0);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('a journal failure after the owner cancelled deletes the candidate once capture is impossible', async () => {
+  const f = await fixture('completed', false);
+  try {
+    f.input.fileWorkspace!.collect = async () => ({ private_candidate: true });
+    f.input.fileWorkspace!.abandoned = async () => true;
+    f.journal.recordRuntime = async () => { throw Error('synthetic_runtime_commit_failed'); };
+    await assert.rejects(runContainedModelCall(f.input, f.journal, f.config), /synthetic_runtime_commit_failed/);
+    assert.equal(f.journal.intents.length, 1, 'journal failures must never cause another provider execution');
+    assert.equal(f.captures(), 1, 'capture is still attempted first');
+    assert.deepEqual(await readdir(f.root), []);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+for (const answer of ['live', 'unknown'] as const) test(`a ${answer} run keeps the fail-closed retention`, async () => {
+  const f = await fixture('timeout', false), controller = new AbortController();
+  try {
+    const result = await runContainedModelCall({ ...f.input, signal: controller.signal,
+      fileWorkspace: { ...f.input.fileWorkspace!, abandoned: async () => { if (answer === 'unknown') throw Error('synthetic_database_down'); return false; } },
+      onEvent: event => { if (event.type === 'item.started') controller.abort(new Error('synthetic lease no longer valid')); }
+    }, f.journal, { ...f.config, authoring_timeout_ms: 10_000 });
+    assert.equal(result.error_code, 'MODEL_CANCELLED');
+    assert.equal(await createFileWorkspaceRetention(f.root).pendingCount(), 1);
+    const marker = JSON.parse(await readFile(join(f.workspace(), '../retention.json'), 'utf8'));
+    assert.equal(marker.state, 'operator_action_required');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
 test('stage and restart inventory use the same explicit and legacy workspace roots', () => {
   const names=['BB_FILE_AUTHORING_WORK_ROOT','BB_PARSE_STAGING_DIR','BB_CODEX_WORK_ROOT'] as const;
   const saved=Object.fromEntries(names.map(name=>[name,process.env[name]]));

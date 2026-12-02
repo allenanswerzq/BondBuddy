@@ -14,7 +14,7 @@ import { loadUnifiedInput,type UnifiedInput } from './unified-input.js';
 import { AuthoringSourceUnreadable, finalizeFormat, runFormatPython, prepareFormatSource, FORMAT_JSON_MAX, type FormatDiagnostic } from './file-authoring-format.js';
 import { verifyWordQuality } from './file-authoring-quality.js';
 import { HostWordRendererError, verifyHostWordRenderer } from './file-authoring-renderer.js';
-import { fileAuthoringWorkRoot } from './codex-file-retention.js';
+import { fileAuthoringWorkRoot, runAbandonedByOwner } from './codex-file-retention.js';
 import { buildFileAuthoringInstructions, FILE_AUTHORING_HOST_RENDER_HANDOFF, FILE_AUTHORING_BATCH_POLICY_FILE,
   FILE_AUTHORING_SMALL_BATCH_POLICY, FILE_AUTHORING_OUTPUT_LIMIT_RETRY } from './file-authoring-instructions.js';
 import { authorizedFileAuthoringRecovery, fileAuthoringContextDeadline, recoverFileAuthoringInput, restoreFileAuthoringWork, saveFileAuthoringRecovery,
@@ -311,6 +311,7 @@ export function fileAuthoringStage(options:{model?:typeof codexModelStage;load?:
       },
       fileWorkspace:{completionCheck:true,recovery:!!savedRecovery,get deadlineAt(){return deadlineAt;},prepare,collect,
         drainProgress:()=>periodicCapture,
+        abandoned:()=>runAbandonedByOwner(ctx.pool,ctx.lease),
         onFailure:async(cwd,intent)=>{
           try{
             await periodicCapture;

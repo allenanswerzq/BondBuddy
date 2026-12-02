@@ -852,7 +852,11 @@ export type ContainedCallInput = {
   materialTools?: MaterialToolData;
   /** Persist host read receipts alongside the model result (never combined with live search). */
   materialToolsTrace?: true;
-  fileWorkspace?: { completionCheck?: boolean; reviewCompletionCheck?: boolean; recovery?: boolean; deadlineAt?:string; onFailure?: (cwd:string,intent:ProviderCallIntent)=>Promise<void>; drainProgress?:()=>Promise<void>; prepare: (cwd:string)=>Promise<void>; collect: (cwd:string,intent:ProviderCallIntent,response?:{text:string;diagnostics?:CodexProcessResult['file_diagnostics']})=>Promise<unknown> };
+  fileWorkspace?: { completionCheck?: boolean; reviewCompletionCheck?: boolean; recovery?: boolean; deadlineAt?:string; onFailure?: (cwd:string,intent:ProviderCallIntent)=>Promise<void>; drainProgress?:()=>Promise<void>; prepare: (cwd:string)=>Promise<void>; collect: (cwd:string,intent:ProviderCallIntent,response?:{text:string;diagnostics?:CodexProcessResult['file_diagnostics']})=>Promise<unknown>;
+    /** True only when the run can never execute again because its owner cancelled it. A candidate
+     * that would otherwise be retained is then deleted: no node can repeat the call, and a retained
+     * candidate would block every later run on this worker until an operator removed it. */
+    abandoned?: ()=>Promise<boolean> };
   /** Immutable evidence and pinned Markdown. Receipts come only from the host MCP trace. */
   reviewTools?: ReviewToolData;
 };
@@ -1018,6 +1022,13 @@ async function containedModelCall(input: ContainedCallInput, journal: CodexJourn
       let spoolReceipt:DurableSpoolReceipt|undefined,permitReleased=false,captureRegistered=false;
       let frozenSpoolIdentity:DurableSpoolIdentity|undefined,sealedHandoff:PendingSealedCaptureHandle|undefined;
       const retainLocally = async (reason: string, captureFailure: string) => {
+        if (!retentionRecorded && input.fileWorkspace?.abandoned && await input.fileWorkspace.abandoned().catch(() => false)) {
+          retainAttempt = retainAfterCommit = false;
+          retentionRecorded = true;
+          process.stderr.write(JSON.stringify({event:'file_authoring_candidate_discarded',run_id:intent.run_id,
+            call_id:intent.call_id,logical_call_id:intent.logical_call_id,reason,capture_failure:captureFailure,cause:'run_cancelled'})+'\n');
+          return;
+        }
         retainAttempt = retainAfterCommit = true;
         releaseActiveWorkspace?.();
         if (retentionRecorded) return;
