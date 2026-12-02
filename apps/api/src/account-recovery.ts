@@ -4,7 +4,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { PoolClient } from 'pg';
 import type { Static } from '@sinclair/typebox';
 import { schemas, RECOVERY_POLICY as policy, RECOVERY_ROLE, RECOVERY_EVENT_TYPES } from '@bondbuddy/contracts';
-import { checkPassword, clearCookies, json, origin, passwordOptions, passwordValid, session, type AuthConfig } from './auth.js';
+import { checkPassword, clearCookies, json, origin, passwordOptions, passwordTransaction, passwordValid, session, type AuthConfig } from './auth.js';
 import { date, digest, missing, Problem, transaction, uid } from './data.js';
 
 type Input<K extends keyof typeof schemas> = Static<(typeof schemas)[K]>;
@@ -71,7 +71,7 @@ export function installAccountRecovery(app:FastifyInstance,config:AuthConfig) {
     const contact=b.contact.trim();
     if(contact.length<3 || (b.kind==='email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact)))throw new Problem(422,'VALIDATION_FAILED','Check the contact address');
     await rate([[`bind:${p.userId}`,10]]);
-    const result=await transaction(db,async c=>{
+    const result=await passwordTransaction(db,async c=>{
       const u=await lockUser(c,p.userId);await validSession(c,p.userId,p.sessionId);
       if(await checkPassword(c,u.username,b.current_password,r.ip)!==p.userId)return null;
       await c.query("UPDATE bb_recovery_channels SET state='revoked',contact=NULL,code_hash=NULL WHERE user_id=$1 AND state='pending'",[p.userId]);
@@ -167,7 +167,7 @@ export function installAccountRecovery(app:FastifyInstance,config:AuthConfig) {
     publicJson(r);await requireReady();const b=r.body as Input<'RecoveryResetRequest'>;
     if(!passwordValid(b.new_password))throw new Problem(422,'VALIDATION_FAILED','Password must be 12–128 characters');
     await rate([[`reset-source:${r.ip}`,30],[`reset-token:${digest(b.token)}`,5]]);
-    const result=await transaction(db,async c=>{
+    const result=await passwordTransaction(db,async c=>{
       const found=await c.query('SELECT user_id FROM bb_recovery_tickets WHERE token_hash=$1',[digest(b.token)]);if(!found.rows[0]?.user_id)throw invalid();
       let u;try{u=await lockUser(c,found.rows[0].user_id);}catch{throw invalid();}
       const q=await c.query(`SELECT t.* FROM bb_recovery_tickets t JOIN bb_recovery_channels b ON b.id=t.binding_id AND b.user_id=t.user_id AND b.state='verified'

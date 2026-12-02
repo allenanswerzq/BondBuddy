@@ -10,6 +10,20 @@ export type AuthConfig = { pool: Pool; allowedOrigin?: string; termsVersion?: st
 export const passwordOptions = { type: argon2.argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 };
 const dummyHash = argon2.hash(randomBytes(32), passwordOptions);
 const loginError = () => new Problem(401,'UNAUTHENTICATED','Invalid username or password');
+// Argon2 runs on libuv's small worker pool (4 threads by default, shared with file I/O). Password
+// checks hold a pooled database connection and account locks while they wait for it, so a burst of
+// logins used to take every connection and stall all other requests. Admit a few password
+// operations at a time; the rest wait here before they take a connection.
+export const PASSWORD_WORK_CONCURRENCY = 2;
+let passwordActive = 0;
+const passwordWaiting: Array<() => void> = [];
+export async function passwordWork<T>(work: () => Promise<T>): Promise<T> {
+  if (passwordActive < PASSWORD_WORK_CONCURRENCY) passwordActive++;
+  else await new Promise<void>(resolve => passwordWaiting.push(resolve));
+  try { return await work(); }
+  finally { const next = passwordWaiting.shift(); if (next) next(); else passwordActive--; }
+}
+export const passwordTransaction = <T>(pool: Pool, fn: (client: PoolClient) => Promise<T>) => passwordWork(() => transaction(pool, fn));
 // Re-authentication inside a live session must not look like session expiry to the browser.
 const passwordError = () => new Problem(403,'PASSWORD_INVALID','Current password is incorrect');
 const terminalRunStates = ['succeeded','test_completed','failed','cancelled','rejected'];
@@ -122,7 +136,7 @@ export function installAuth(app: FastifyInstance, config: AuthConfig) {
     const name=username(b.username);
     if(!passwordValid(b.password))throw new Problem(422,'VALIDATION_FAILED','Password must be 12–128 characters without control characters');
     if(b.accepted_terms_version!==config.termsVersion)throw new Problem(422,'AGREEMENT_REQUIRED','Current agreement version required');
-    const hash=await argon2.hash(b.password,passwordOptions);
+    const hash=await passwordWork(()=>argon2.hash(b.password,passwordOptions));
     const result=await transaction(db,async client=>{
       const userId=uid(), eventId=uid();
       const inserted=await client.query('INSERT INTO bb_users(id,username) VALUES($1,$2) ON CONFLICT(username) DO NOTHING RETURNING id',[userId,name]);
@@ -144,7 +158,7 @@ export function installAuth(app: FastifyInstance, config: AuthConfig) {
     const name=username(b.username);
     if(Buffer.byteLength(b.password,'utf8')>512)throw loginError();
     const source=request.ip; // Fastify's trusted remote address; never trust an arbitrary forwarded header.
-    const result=await transaction(db,async client=>{
+    const result=await passwordTransaction(db,async client=>{
       const userId=await checkPassword(client,name,b.password,source);
       if(!userId)return null;
       const logged=await newSession(client,userId);
@@ -223,8 +237,8 @@ export function installAuth(app: FastifyInstance, config: AuthConfig) {
     const b=request.body as {current_password:string;new_password:string};
     if(Buffer.byteLength(b.current_password,'utf8')>512)throw passwordError();
     if(!passwordValid(b.new_password))throw new Problem(422,'VALIDATION_FAILED','Password must be 12–128 characters without control characters');
-    const hash=await argon2.hash(b.new_password,passwordOptions);
-    const result=await transaction(db,async client=>{
+    const hash=await passwordWork(()=>argon2.hash(b.new_password,passwordOptions));
+    const result=await passwordTransaction(db,async client=>{
       const u=await client.query("SELECT username FROM bb_users WHERE id=$1 AND status='active' FOR UPDATE",[p.userId]);
       // Legacy phone identities have no password to prove, so there is no path from a new credential to their data.
       if(!u.rows[0]?.username || await checkPassword(client,u.rows[0].username,b.current_password,request.ip)!==p.userId)return null;
@@ -246,7 +260,7 @@ export function installAuth(app: FastifyInstance, config: AuthConfig) {
     const p=await session(request,config,true);json(request);
     const b=request.body as {password:string;confirm_username:string};
     if(Buffer.byteLength(b.password,'utf8')>512)throw passwordError();
-    const result=await transaction(db,async client=>{
+    const result=await passwordTransaction(db,async client=>{
       // Holding the user row blocks the closed-owner insert triggers until this transaction commits.
       const u=await client.query("SELECT username FROM bb_users WHERE id=$1 AND status='active' FOR UPDATE",[p.userId]);
       const name=u.rows[0]?.username as string|undefined;
