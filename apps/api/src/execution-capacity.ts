@@ -1,5 +1,6 @@
 import {SHARED_BATCH_CAPACITY} from './batch-admission.js';
 import {Pool,type PoolClient} from 'pg';
+import {AdmissionPool} from './pg-admission.js';
 import {finalizeExecutionRunDenial,resumeExecutionRunAuthorization,type ExecutionDenialScope} from './execution-run-denial.js';
 import {Value} from '@sinclair/typebox/value';
 import {createHash,randomUUID} from 'node:crypto';
@@ -22,10 +23,12 @@ export function executionNodeForPool(pool:Pool){return contexts.get(pool);}
 function bind(pool:Pool,context:ExecutionNodeContext){if(!Value.Check(ExecutionNodeContextSchema,context))throw Error('EXECUTION_NODE_IDENTITY_INVALID');contexts.set(pool,context);}
 /** A bounded control connection inherits only a previously trusted session and
  * the source database role. It never enrolls, accepts an external identity, or
- * acquires a model permit. Every connected socket closes before work returns. */
+ * acquires a model permit. Every connected socket closes before work returns.
+ * It opens a fresh session each time, so it waits out "too many clients" like the
+ * worker's main pool instead of failing the run that needed it. */
 export async function withExecutionControlPool<T>(source:Pool,work:(control:Pool)=>Promise<T>):Promise<T>{
  const context=executionNodeForPool(source);if(!context)throw Error('EXECUTION_CONTROL_SESSION_REQUIRED');
- const control=new Pool({...source.options,max:1,connectionTimeoutMillis:3000,query_timeout:3000,idleTimeoutMillis:1000,allowExitOnIdle:true,
+ const control=new AdmissionPool({...source.options,max:1,connectionTimeoutMillis:3000,query_timeout:3000,idleTimeoutMillis:1000,allowExitOnIdle:true,
   statement_timeout:2000,lock_timeout:1000,idle_in_transaction_session_timeout:3000,
   application_name:'bondbuddy_execution_control',options:[source.options.options??'','-c statement_timeout=2000 -c lock_timeout=1000 -c idle_in_transaction_session_timeout=3000'].join(' ')});
  const ended:Promise<void>[]=[];

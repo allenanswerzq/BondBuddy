@@ -12,6 +12,7 @@ import {digest,transaction,type PrivateBlobs} from '@bondbuddy/api/data';
 import {grantCredits,reserveCreditLots} from '../../api/dist/billing.js';
 import {inputManifestHash} from '@bondbuddy/api/production-rule-pin';
 import {configureExecutionCapacity,registerExecutionRuntime,heartbeatExecutionRuntime,withExecutionControlPool} from '@bondbuddy/api/execution-capacity';
+import {AdmissionPool} from '@bondbuddy/api/pg-admission';
 import {claim,releaseLease,completeManagedRunRelease,commitChapter,finish,registerRecoveredCaptureEvidence} from '@bondbuddy/api/queue';
 import {emptyUpdateDetails,type AuthoringWorkflowV1} from '@bondbuddy/contracts';
 import {isolatedTestDatabase} from './test-database.js';
@@ -298,6 +299,7 @@ test('real workflow checkpoints, phase handoff and unknown call barrier',{
    try{
     worker.options.statement_timeout=10000;
     await withExecutionControlPool(worker,async control=>{
+     assert.ok(control instanceof AdmissionPool,'control sessions wait for a server slot instead of failing on 53300');
      const settings=(await control.query("SELECT current_setting('statement_timeout') AS statement,current_setting('lock_timeout') AS lock,current_setting('idle_in_transaction_session_timeout') AS idle")).rows[0];
      assert.deepEqual(settings,{statement:'2s',lock:'1s',idle:'3s'},'source settings cannot enlarge control budgets');
     });
