@@ -1,3 +1,4 @@
+import { RUN_EVENT_READ_GAP_MS, runPollDelay } from './run-poll.js';
 import { onTaskRestart } from './task-restart.js';
 import { canReviewFirstDraft, checkedFirstDraftExclusions, sameFirstDraftExclusions } from './first-draft-confirmation';
 import type { FirstDraftConfirmationRequest, FirstDraftExclusionsResponse, ProspectusVersions } from '@bondbuddy/contracts';
@@ -176,6 +177,7 @@ export class ProjectExecution {
   private eventStream?: EventSource;
   private streamRun?: string;
   private streamDirty = false;
+  private lastPollAt = 0;
   private busy = false;
   private inputReadUncertain = false;
   private inputWriteUncertain = false;
@@ -971,10 +973,11 @@ export class ProjectExecution {
     if(this.streamRun===run.run_id||typeof EventSource==='undefined')return;
     this.eventStream?.close();this.streamRun=run.run_id;
     const stream=this.eventStream=new EventSource('/api/v1/runs/'+encodeURIComponent(run.run_id)+'/stream');
-    const changed=()=>{if(!this.active||this.run?.run_id!==run.run_id)return;this.streamDirty=true;if(!this.polling)void this.poll();};
+    const changed=()=>{if(!this.active||this.run?.run_id!==run.run_id)return;this.streamDirty=true;if(!this.polling)this.pollAfterEvent();};
     stream.addEventListener('run.progress',changed);stream.addEventListener('run.state_changed',changed);
     stream.addEventListener('artifact.ready',changed);
     // Regular authenticated polling remains the fallback, including after session refresh.
+    stream.addEventListener('error',()=>{if(stream.readyState===EventSource.CLOSED)changed();});
   }
   private async loadCharge() {
     const run = this.run;
@@ -1110,7 +1113,7 @@ export class ProjectExecution {
   private async poll() {
     clearTimeout(this.timer);
     if (!this.run || !this.active || this.polling) return;
-    this.polling = true;this.streamDirty = false;
+    this.polling = true;this.streamDirty = false;this.lastPollAt = Date.now();
     const id = this.run.run_id;
     const readVersion = this.runReadVersion;
     try {
@@ -1161,11 +1164,19 @@ export class ProjectExecution {
     } finally {
       this.polling = false; this.render();
       if (this.active && this.run && !['succeeded', 'test_completed', 'failed', 'cancelled', 'rejected'].includes(this.run.state)) {
-        if (readVersion !== this.runReadVersion || this.streamDirty) {
+        if (readVersion !== this.runReadVersion) {
           if (!this.restoring) void this.poll();
-        } else this.timer = setTimeout(() => { void this.poll(); }, 2000);
+        } else if (this.streamDirty) {
+          if (!this.restoring) this.pollAfterEvent();
+        } else this.timer = setTimeout(() => { void this.poll(); }, runPollDelay(this.eventStream));
       }
     }
+  }
+  /** Stream events can arrive in bursts; keep event-triggered reads at least RUN_EVENT_READ_GAP_MS apart. */
+  private pollAfterEvent() {
+    const wait = this.lastPollAt + RUN_EVENT_READ_GAP_MS - Date.now();
+    if (wait <= 0) { void this.poll(); return; }
+    clearTimeout(this.timer); this.timer = setTimeout(() => { void this.poll(); }, wait);
   }
   dispose() { this.creditDialog?.remove(); clearTimeout(this.chargeRetryTimer); this.eventStream?.close(); this.controller.abort(); clearTimeout(this.timer); this.delivery?.dispose(); }
 }

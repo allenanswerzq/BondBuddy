@@ -1,3 +1,4 @@
+import { RUN_POLL_MS, runPollDelay, streamTriggeredReads } from './run-poll.js';
 import { onTaskRestart } from './task-restart.js';
 import {uploadPicker,uploadPickerContent} from './upload-picker';
 import {orderedUploadPipeline,UploadPreparationError} from './upload-scheduler';
@@ -962,8 +963,9 @@ export class ReviewWorkspace {
     if(this.streamRun===run.run_id||typeof EventSource==='undefined')return;
     this.eventStream?.close();this.streamRun=run.run_id;
     const stream=this.eventStream=new EventSource('/api/v1/runs/'+encodeURIComponent(run.run_id)+'/stream');
-    const changed=()=>{if(this.live())void this.refresh();};
+    const changed=streamTriggeredReads(()=>this.refresh(),()=>this.live()&&this.eventStream===stream);
     for(const type of ['run.progress','run.state_changed','artifact.ready'])stream.addEventListener(type,changed);
+    stream.addEventListener('error',()=>{if(stream.readyState===EventSource.CLOSED)changed();});
   }
   private async cancelRun(){const run=this.workspace?.active_run??this.run;if(!run||!isActiveRun(run))return;try{const saved=await this.api.runAction(run.run_id,'cancel',this.controller.signal);if(!this.live())return;this.run=saved;this.message('停止请求已提交；本轮版本记录会保留。');await this.refresh();}catch(error){this.message(friendlyError(error,'submit'),true);}}
 
@@ -1255,7 +1257,7 @@ export class ReviewWorkspace {
       if(!this.executionPending){try{localStorage.removeItem(this.executionKey);}catch{}}
     }catch(error){if(this.live()&&generation===this.readGeneration)this.message(`状态暂未更新。${friendlyError(error,'read')}`,true);}finally{this.schedulePoll();}
   }
-  private schedulePoll(){this.connectProgressStream();clearTimeout(this.pollTimer);if(this.live()&&(isActiveRun(this.workspace?.active_run)||isActiveRun(this.run)||this.workspace?.messages.some(m=>m.role==='user'&&['queued','running'].includes(m.reply_status))))this.pollTimer=setTimeout(()=>void this.refresh(),2000);}
+  private schedulePoll(){this.connectProgressStream();clearTimeout(this.pollTimer);const replying=this.workspace?.messages.some(m=>m.role==='user'&&['queued','running'].includes(m.reply_status));if(this.live()&&(isActiveRun(this.workspace?.active_run)||isActiveRun(this.run)||replying))this.pollTimer=setTimeout(()=>void this.refresh(),replying?RUN_POLL_MS:runPollDelay(this.eventStream));}
   private openDialog(title:string,content:string,actions:{label:string;primary?:boolean;action:()=>void|Promise<void>}[]){
     this.dialog?.remove();const dialog=document.createElement('dialog');dialog.className='review-dialog';dialog.setAttribute('aria-labelledby','review-dialog-title');dialog.innerHTML=`<header class="review-dialog-head"><h2 id="review-dialog-title">${esc(title)}</h2><button class="review-agent-close" aria-label="关闭">×</button></header><div class="review-dialog-content">${content}<p class="review-status review-warning" id="review-dialog-status" role="status"></p></div><footer class="review-dialog-actions"><button class="btn secondary" data-dialog-cancel>返回</button>${actions.map((action,i)=>`<button class="btn ${action.primary?'primary':'secondary'}" data-dialog-action="${i}">${esc(action.label)}</button>`).join('')}</footer>`;
     document.body.append(dialog);this.dialog=dialog;
