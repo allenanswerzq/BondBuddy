@@ -163,6 +163,10 @@ export function createServer(settings: Settings = {}) {
   // Fastify runs onClose hooks in reverse registration order. Register the
   // owned pool first so in-flight payment/statement reconciliation drains first.
   if(!settings.pool)app.addHook('onClose',async()=>{await pool.end();});
+  // pg emits 'error' on the pool when an idle connection drops (database restart, failover, network
+  // reset). Without a listener Node treats it as unhandled and the whole API process exits; the pool
+  // already discards that client and opens a new one on the next query.
+  if(!settings.pool)pool.on('error',error=>{process.stderr.write(JSON.stringify({event:'database_idle_client_error',code:(error as {code?:string}).code??null,message:error.message})+'\n');});
   // Historical tariffs remain executable through their persisted contracts. They
   // are no longer selectable by deployment flags for a new HTTP commission.
   // The explicit fixture seam exists only inside Node's test runner.
