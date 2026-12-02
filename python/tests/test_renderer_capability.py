@@ -117,6 +117,25 @@ class RendererInfrastructureTests(unittest.TestCase):
         self.assertEqual(result['status'], 'not_required')
         render.assert_not_called()
 
+    def test_known_ready_probe_skips_only_the_synthetic_render(self):
+        long_body = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                     + '<w:p><w:r><w:t>Synthetic long prospectus paragraph.</w:t></w:r></w:p>' * 120
+                     + '</w:body></w:document>').encode()
+        with patch.object(document_size, 'package', return_value={'word/document.xml': long_body}), \
+                patch.object(document_size.shutil, 'which', return_value='/synthetic/libreoffice'), \
+                patch.object(document_size, 'render_pages') as render:
+            reused = document_size.probe_renderer(source='synthetic.docx', known_ready=True)
+        self.assertEqual(reused['status'], 'ready')
+        self.assertEqual(reused['probe'], 'reused')
+        render.assert_not_called()
+        with patch.dict('os.environ', {'BONDBUDDY_WORD_LIBREOFFICE': ''}), \
+                patch.object(document_size.shutil, 'which', return_value=None):
+            missing = document_size.probe_renderer(known_ready=True)
+        self.assertEqual(missing['reason'], 'renderer_missing', 'reuse still requires an installed renderer')
+        with patch.object(document_size, 'package', side_effect=ValueError('synthetic invalid package')):
+            invalid = document_size.probe_renderer(source='synthetic.docx', known_ready=True)
+        self.assertEqual(invalid['reason'], 'baseline_invalid', 'reuse still checks every source')
+
 
 if __name__ == '__main__':
     unittest.main()

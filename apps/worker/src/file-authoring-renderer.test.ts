@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -59,4 +59,34 @@ test('host renderer preserves cancellation and does not treat an interrupted pro
   usePython(t, await fakePython(t, 'setTimeout(()=>{},10000);'));
   const controller = new AbortController(); controller.abort();
   await assert.rejects(verifyHostWordRenderer(undefined, controller.signal), /abort/i);
+});
+
+test('a recent full probe skips only the repeated render, and any failure ends the reuse', { skip: process.platform === 'win32' }, async t => {
+  const { verifyHostWordRenderer, forgetHostWordRendererProbe } = await import('./file-authoring-renderer.js');
+  forgetHostWordRendererProbe();
+  t.after(forgetHostWordRendererProbe);
+  const root = await mkdtemp(join(tmpdir(), 'bb-renderer-reuse-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const calls = join(root, 'calls.log');
+  const healthy = await fakePython(t, `const fs=require('node:fs');const reuse=process.argv.includes('--renderer-known-ready');
+    fs.appendFileSync(${JSON.stringify(calls)},(reuse?'reuse':'full')+'\\n');
+    process.stdout.write(JSON.stringify({version:'word-renderer-capability-v1',status:'ready',renderer:'LibreOffice',pages:1,...(reuse?{probe:'reused'}:{})}));`);
+  const broken = await fakePython(t, `process.stdout.write(JSON.stringify({version:'word-renderer-capability-v1',status:'unavailable',reason:'renderer_missing'}));process.exitCode=1;`);
+  const unrequested = await fakePython(t, `process.stdout.write(JSON.stringify({version:'word-renderer-capability-v1',status:'ready',renderer:'LibreOffice',pages:1,probe:'reused'}));`);
+  const history = async () => (await readFile(calls, 'utf8')).trim().split('\n');
+
+  usePython(t, healthy);
+  await verifyHostWordRenderer();
+  await verifyHostWordRenderer();
+  assert.deepEqual(await history(), ['full', 'reuse']);
+
+  process.env.BONDBUDDY_WORD_PYTHON = broken;
+  await assert.rejects(verifyHostWordRenderer(), /WORD_RENDERER_UNAVAILABLE:renderer_missing/);
+  process.env.BONDBUDDY_WORD_PYTHON = healthy;
+  await verifyHostWordRenderer();
+  assert.deepEqual(await history(), ['full', 'reuse', 'full'], 'a failed probe forces the next one to render again');
+
+  forgetHostWordRendererProbe();
+  process.env.BONDBUDDY_WORD_PYTHON = unrequested;
+  await assert.rejects(verifyHostWordRenderer(), /WORD_RENDERER_REPORT_INVALID/, 'reuse is never accepted unless requested');
 });

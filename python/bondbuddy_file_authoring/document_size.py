@@ -168,7 +168,9 @@ def render_pages(parts, root, label, executable):
         raise PageCountError('render_pdf_unreadable')
 
 
-def probe_renderer(source=None):
+def probe_renderer(source=None, *, known_ready=False):
+    """known_ready: this worker rendered the fixed probe page recently. The source and
+    executable checks still run; only the repeated synthetic render is skipped."""
     result = {'version': 'word-renderer-capability-v1', 'status': 'unavailable'}
     if source is not None:
         try:
@@ -179,6 +181,8 @@ def probe_renderer(source=None):
     executable = os.environ.get('BONDBUDDY_WORD_LIBREOFFICE') or shutil.which('libreoffice') or shutil.which('soffice')
     if not executable:
         return {**result, 'reason': 'renderer_missing'}
+    if known_ready:
+        return {**result, 'status': 'ready', 'renderer': 'LibreOffice', 'pages': 1, 'probe': 'reused'}
     # A minimal, fixed, single-page OPC package. No source body enters this probe.
     synthetic = {
         '[Content_Types].xml': b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
@@ -246,8 +250,9 @@ def main():
     import sys
     parser = argparse.ArgumentParser(description='Probe trusted host Word renderer capability')
     parser.add_argument('--source', type=Path)
+    parser.add_argument('--renderer-known-ready', action='store_true')
     args = parser.parse_args()
-    report = probe_renderer(args.source)
+    report = probe_renderer(args.source, known_ready=args.renderer_known_ready)
     sys.stdout.write(json.dumps(report, separators=(',', ':')) + '\n')
     return 1 if report['status'] == 'unavailable' else 0
 
