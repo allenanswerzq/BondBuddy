@@ -168,3 +168,56 @@ test('project messages persist exact edits, replay, ordered history, audited pla
         'new saves cannot silently append to a malformed chain');
     } finally { await app.close(); await pool.end(); }
   });
+
+test('a message page reuses pooled sessions, audits each body and leaves no session state behind',
+  { skip: !connection }, async () => {
+    const pool = new Pool({ connectionString: connection });
+    let connects = 0;
+    pool.on('connect', () => { connects++; });
+    const storage = new Map<string, Buffer>();
+    const blobs: PrivateBlobs = {
+      async put(key, bytes) { storage.set(key, bytes); },
+      async get(key) { const bytes = storage.get(key); if (!bytes) throw Error('Blob missing'); return bytes; },
+      async getIfExists(key) { return storage.get(key) ?? null; },
+      async getIfExistsBounded(key) { return storage.get(key) ?? null; },
+      async exists(key) { return storage.has(key); },
+      async delete(key) { storage.delete(key); },
+    };
+    const owner = `msg-pool-${uid().slice(0, 8)}`;
+    const app = createServer({ pool, blobs, allowedOrigin: 'http://bondbuddy.test',
+      principal: async () => ({ userId: owner, csrfVerified: true }) });
+    const send = (method: string, url: string, payload?: unknown) =>
+      app.inject({ method: method as never, url, headers: { origin: 'http://bondbuddy.test' }, payload: payload as never });
+    const audits = async () => (await pool.query(
+      "SELECT count(*)::integer AS n FROM bb_log_access_audit WHERE actor_id=$1 AND purpose='project_message_view'", [owner])).rows[0].n as number;
+    try {
+      await pool.query('INSERT INTO bb_users(id,username) VALUES($1,$2)', [owner, owner.replaceAll('-', '_')]);
+      const created = await send('POST', '/api/v1/projects',
+        { name: 'Synthetic pooled history', kind: 'review', issuer_name: null, market: null, offering: null });
+      assert.equal(created.statusCode, 201, created.body);
+      const path = `/api/v1/projects/${created.json().project_id}/messages`;
+      for (const n of [1, 2, 3]) {
+        const saved = await send('POST', path, { message_id: `message-${n}`, submission_request_id: `req-${n}`,
+          expected_message_version: null, body: `Synthetic requirement ${n}`, material_versions: [] });
+        assert.equal(saved.statusCode, 201, saved.body);
+      }
+      assert.equal((await send('GET', path)).statusCode, 200);
+      const auditsBefore = await audits();
+      const connectsBefore = connects;
+      const page = await send('GET', path);
+      assert.equal(page.statusCode, 200, page.body);
+      assert.deepEqual(page.json().items.map((item: { body: string }) => item.body),
+        ['Synthetic requirement 1', 'Synthetic requirement 2', 'Synthetic requirement 3']);
+      assert.equal(connects - connectsBefore, 0, 'a warm page read opens no new database session');
+      assert.equal(await audits() - auditsBefore, 3, 'every message body read keeps its own audit row');
+      assert.equal((await pool.query(`SELECT count(*)::integer AS n FROM pg_locks
+        WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`)).rows[0].n, 0,
+        'snapshot locks are released before the session returns to the pool');
+      const idle = await Promise.all(Array.from({ length: pool.totalCount }, () => pool.connect()));
+      try {
+        for (const client of idle)
+          assert.equal((await client.query("SELECT current_setting('statement_timeout') AS value")).rows[0].value, '0',
+            'a pooled session never keeps the route deadline');
+      } finally { for (const client of idle) client.release(); }
+    } finally { await app.close(); await pool.end(); }
+  });

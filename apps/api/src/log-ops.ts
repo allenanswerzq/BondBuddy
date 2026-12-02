@@ -1290,53 +1290,121 @@ export async function adminPromptView(pool: Pool, blobs: PrivateBlobs, actorId: 
   finally { signal?.removeEventListener('abort', abort); }
 }
 
-/** Owner-only message history read. Audit is committed before private Blob access;
- * the same snapshot lock prevents the retention purge from racing the read. */
-export async function ownerProjectMessageBody(
-  pool: Pool, blobs: PrivateBlobs, owner: string, projectId: string, snapshotId: string,
-  expectedHash: string, signal?: AbortSignal,
-): Promise<string> {
-  if (!validId(snapshotId) || !validId(owner) || !validId(projectId) || !/^[a-f0-9]{64}$/.test(expectedHash)) throw missing();
+/** Try-lock every snapshot of one message page on a single session. The locks are taken in
+ * sorted order and never wait, so two pages can only retry, never deadlock. */
+async function acquirePromptLocks(pool: Pool, snapshotIds: string[], signal?: AbortSignal, deadlineAt?: number): Promise<PoolClient> {
+  if (snapshotIds.length === 1) return acquirePromptLock(pool, snapshotIds[0], signal, deadlineAt);
+  let retryMs = 25;
+  for (;;) {
+    if (signal?.aborted) throw promptAbort();
+    if (pool.idleCount === 0 && pool.totalCount >= (pool.options.max ?? 10)) {
+      await waitPromptRetry(retryMs, signal);
+      retryMs = Math.min(retryMs * 2, 250);
+      continue;
+    }
+    const client = await connectPrompt(pool, signal);
+    let locked = false;
+    try {
+      if (signal?.aborted) throw promptAbort();
+      await setPromptStatementTimeout(client, deadlineAt, signal);
+      // Every lock is attempted; a partial set is dropped with the destroyed session below.
+      locked = (await client.query(`SELECT bool_and(pg_try_advisory_lock(hashtext('prompt_snapshot'),hashtext(w.id))) AS locked
+        FROM unnest($1::text[]) WITH ORDINALITY AS w(id,n)`, [snapshotIds])).rows[0].locked === true;
+      if (signal?.aborted) throw promptAbort();
+      if (locked) return client;
+      client.release(true);
+    } catch (error) {
+      client.release(true);
+      throw error;
+    }
+    await waitPromptRetry(retryMs, signal);
+    retryMs = Math.min(retryMs * 2, 250);
+  }
+}
+
+/** Return a prompt session to the pool only after clearing its session state: the advisory
+ * locks and the route-specific statement_timeout. Any doubt destroys the session instead. */
+async function releasePromptSession(client: PoolClient, clean: boolean) {
+  if (!clean) { client.release(true); return; }
+  try {
+    await client.query('SELECT pg_advisory_unlock_all()');
+    await client.query('RESET statement_timeout');
+    client.release();
+  } catch {
+    client.release(true);
+  }
+}
+
+export type OwnerProjectMessageRef = { snapshotId: string; expectedHash: string };
+
+/** Owner-only message history read for one page. Each body keeps its own audit row, all
+ * committed before any private Blob access; the snapshot locks prevent the retention purge
+ * from racing the reads. One session and one audit transaction serve the whole page, and
+ * the Blob reads run in parallel, so a page no longer costs one new database session and
+ * one sequential Blob round trip per message. */
+export async function ownerProjectMessageBodies(
+  pool: Pool, blobs: PrivateBlobs, owner: string, projectId: string, refs: OwnerProjectMessageRef[],
+  signal?: AbortSignal,
+): Promise<string[]> {
+  if (!validId(owner) || !validId(projectId) || refs.some(ref => !validId(ref.snapshotId) || !/^[a-f0-9]{64}$/.test(ref.expectedHash))) throw missing();
+  if (!refs.length) return [];
+  const snapshotIds = [...new Set(refs.map(ref => ref.snapshotId))].sort();
   const deadlineAt = performance.now() + 60_000;
-  const client = await acquirePromptLock(pool, snapshotId, signal, deadlineAt);
+  const client = await acquirePromptLocks(pool, snapshotIds, signal, deadlineAt);
+  let clean = false;
   try {
     await setPromptStatementTimeout(client, deadlineAt, signal);
     await client.query('BEGIN');
-    let row: { object_key: string; content_sha256: string } | undefined;
+    let rows: { id: string; object_key: string; content_sha256: string }[];
     try {
-      row = (await client.query(`SELECT s.object_key,s.content_sha256 FROM bb_snapshot_refs s
+      rows = (await client.query(`SELECT s.id,s.object_key,s.content_sha256 FROM bb_snapshot_refs s
         JOIN bb_users u ON u.id=s.owner_user_id AND u.status='active'
         JOIN bb_projects p ON p.owner_user_id=s.owner_user_id AND p.id=s.project_id AND p.deleted_at IS NULL
         LEFT JOIN bb_log_content_tombstones t ON t.content_kind='prompt_snapshot' AND t.content_id=s.id
-        WHERE s.id=$1 AND s.owner_user_id=$2 AND s.project_id=$3 AND s.snapshot_kind='user_prompt'
-          AND s.content_sha256=$4 AND t.id IS NULL`,
-      [snapshotId, owner, projectId, expectedHash])).rows[0];
+        WHERE s.id=ANY($1::text[]) AND s.owner_user_id=$2 AND s.project_id=$3 AND s.snapshot_kind='user_prompt'
+          AND t.id IS NULL`,
+      [snapshotIds, owner, projectId])).rows;
       await client.query(`INSERT INTO bb_log_access_audit(id,actor_id,owner_user_id,purpose,filter_hash,actor_role,target_ref)
-        VALUES($1,$2,$3,'project_message_view',$4,'owner_service',$5)`,
-      [uid(), owner, owner, digest(JSON.stringify({ projectId, snapshotId })), snapshotId]);
+        SELECT a.id,$1,$1,'project_message_view',a.filter_hash,'owner_service',a.target_ref
+        FROM unnest($2::text[],$3::text[],$4::text[]) AS a(id,filter_hash,target_ref)`,
+      [owner, refs.map(() => uid()), refs.map(ref => digest(JSON.stringify({ projectId, snapshotId: ref.snapshotId }))), refs.map(ref => ref.snapshotId)]);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
     }
-    if (!row || signal?.aborted) throw new Problem(503, 'DATA_UNAVAILABLE', 'Saved message content is unavailable');
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const found = refs.map(ref => byId.get(ref.snapshotId));
+    if (signal?.aborted || found.some((row, i) => !row || row.content_sha256.trim() !== refs[i].expectedHash))
+      throw new Problem(503, 'DATA_UNAVAILABLE', 'Saved message content is unavailable');
     const abortRead = () => rejectAbort?.(new Problem(503, 'DATA_UNAVAILABLE', 'Message read aborted'));
     let rejectAbort: ((error: Error) => void) | undefined;
     const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
+    aborted.catch(() => undefined);
     signal?.addEventListener('abort', abortRead, { once: true });
-    let bytes: Buffer | null;
+    let bodies: (Buffer | null)[];
     try {
       if (signal?.aborted) throw new Problem(503, 'DATA_UNAVAILABLE', 'Message read aborted');
-      bytes = await Promise.race([blobs.getIfExistsBounded(row.object_key, 64 * 1024), aborted]);
+      const reads = new Map<string, Promise<Buffer | null>>();
+      for (const row of found) if (!reads.has(row!.id)) reads.set(row!.id, blobs.getIfExistsBounded(row!.object_key, 64 * 1024));
+      bodies = await Promise.race([Promise.all(found.map(row => reads.get(row!.id)!)), aborted]);
     } finally {
       signal?.removeEventListener('abort', abortRead);
     }
-    if (!bytes || digest(bytes) !== expectedHash || signal?.aborted)
+    if (signal?.aborted || bodies.some((bytes, i) => !bytes || digest(bytes) !== refs[i].expectedHash))
       throw new Problem(503, 'DATA_UNAVAILABLE', 'Saved message content is unavailable');
-    return bytes.toString('utf8');
+    clean = true;
+    return bodies.map(bytes => bytes!.toString('utf8'));
   } finally {
-    client.release(true);
+    await releasePromptSession(client, clean);
   }
+}
+
+export async function ownerProjectMessageBody(
+  pool: Pool, blobs: PrivateBlobs, owner: string, projectId: string, snapshotId: string,
+  expectedHash: string, signal?: AbortSignal,
+): Promise<string> {
+  return (await ownerProjectMessageBodies(pool, blobs, owner, projectId, [{ snapshotId, expectedHash }], signal))[0];
 }
 
 export async function adminAlerts(pool: Pool, actorId: string) {

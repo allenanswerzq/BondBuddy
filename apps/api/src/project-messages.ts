@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import { projectMessageSetRef, type ProjectMessageSetRef } from '@bondbuddy/contracts';
 import { conflict, date, digest, missing, Problem, project, transaction, uid, type PrivateBlobs } from './data.js';
 import { emitInternal, internalEvent } from './observability.js';
-import { ownerProjectMessageBody, scrubSecrets } from './log-ops.js';
+import { ownerProjectMessageBodies, scrubSecrets } from './log-ops.js';
 import { loadCurrentProjectMessageSetPin, isProjectMessageSetLockError } from './project-message-set-lock.js';
 import { prepareUserSubmission, verifiedMaterialVersions } from './user-submissions.js';
 
@@ -28,16 +28,29 @@ type StoredMessage = {
 };
 type MessageRow = StoredMessage & { historical_predecessor_id: string | null };
 
-async function messageDto(
-  pool: Pool, blobs: PrivateBlobs, owner: string, projectId: string, row: MessageRow | undefined,
-  member: { message_id: string; message_version: number; submission_id: string; content_sha256: string }, signal?: AbortSignal,
-) {
+type MessageMember = { message_id: string; message_version: number; submission_id: string; content_sha256: string };
+function verifiedRow(row: MessageRow | undefined, member: MessageMember): MessageRow {
   if (!row || row.id !== member.submission_id || row.message_id !== member.message_id ||
       row.message_version !== member.message_version || row.content_sha256.trim() !== member.content_sha256 ||
       (row.message_version === 1 && (row.revises_submission_id || row.historical_predecessor_id)) ||
       (row.message_version > 1 && !row.historical_predecessor_id) ||
       (row.revises_submission_id && row.revises_submission_id !== row.historical_predecessor_id)) throw invalidSet();
-  const text = await ownerProjectMessageBody(pool, blobs, owner, projectId, row.snapshot_id, member.content_sha256, signal);
+  return row;
+}
+
+/** Every row of the page is verified before any body is read; the bodies are then read as one
+ * audited batch. */
+async function messageDtos(
+  pool: Pool, blobs: PrivateBlobs, owner: string, projectId: string,
+  entries: { row: MessageRow | undefined; member: MessageMember }[], signal?: AbortSignal,
+) {
+  const rows = entries.map(({ row, member }) => verifiedRow(row, member));
+  const texts = await ownerProjectMessageBodies(pool, blobs, owner, projectId,
+    rows.map((row, i) => ({ snapshotId: row.snapshot_id, expectedHash: entries[i].member.content_sha256 })), signal);
+  return rows.map((row, i) => messageBody(row, entries[i].member, texts[i]));
+}
+
+function messageBody(row: MessageRow, member: MessageMember, text: string) {
   return { message_id: row.message_id, submission_id: row.id, submission_version: row.version,
     message_version: row.message_version, prompt_snapshot_ref: row.snapshot_id,
     revises_submission_id: row.revises_submission_id ?? row.historical_predecessor_id,
@@ -160,10 +173,8 @@ export async function readProjectMessages(
   [owner, projectId, members.map(m => m.submission_id)])).rows as MessageRow[];
   const byId = new Map(rows.map(row => [row.id, row]));
   if (rows.length !== members.length) throw invalidSet();
-  const items = [];
-  for (const member of members) {
-    items.push(await messageDto(pool, blobs, owner, projectId, byId.get(member.submission_id), member, signal));
-  }
+  const items = await messageDtos(pool, blobs, owner, projectId,
+    members.map(member => ({ row: byId.get(member.submission_id), member })), signal);
 
   const after = start + members.length;
   return { conversation_id: projectId, items, project_message_set_ref: ref,
@@ -191,8 +202,8 @@ export async function readProjectMessageVersion(
         AND v.message_id=$3 AND v.message_version=$4`,
     [owner, projectId, messageId, Number(version)])).rows[0] as MessageRow | undefined;
     if (!row) throw missing();
-    return messageDto(pool, blobs, owner, projectId, row, {
+    return (await messageDtos(pool, blobs, owner, projectId, [{ row, member: {
       message_id: row.message_id, message_version: row.message_version,
       submission_id: row.id, content_sha256: row.content_sha256.trim(),
-    }, signal);
+    } }], signal))[0];
   }
