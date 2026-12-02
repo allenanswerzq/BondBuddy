@@ -4,6 +4,8 @@ import test from 'node:test';
 import {randomUUID} from 'node:crypto';
 import {Pool} from 'pg';
 import {preparedQuery} from './data.js';
+import {auditCreditClient} from './billing-audit.js';
+import {listProjects} from './project-list.js';
 import {runStreamStates} from './stream.js';
 import {isolatedTestDatabase} from './test-database.js';
 
@@ -47,4 +49,40 @@ test('open run streams share one owner-scoped state read',{skip},async()=>{
     assert.equal(foreign,undefined,'another owner cannot read the run');
     assert.equal(deleted,undefined,'a deleted project hides its runs like run()');
   }finally{await pool.end();}
+});
+
+// These lookups run on every dashboard load and in the minute-by-minute billing audit. A full read of
+// any of these tables makes each call cost grow with every customer's history (the audit grows with
+// reservations x events), so the production SQL must reach them through an index condition.
+const historyTables=['bb_credit_events','bb_prospectus_selection','bb_review_artifacts'];
+// A condition only on a later index column still walks the whole index, so the leading column must be bound.
+function fullReads(node:any,leading:Map<string,string>,found:string[]=[]){
+  const relation=node['Relation Name'],type=node['Node Type'],condition=String(node['Index Cond']??'');
+  if(historyTables.includes(relation)&&(type==='Seq Scan'||(/^Index (Only )?Scan$/.test(type)&&!condition.includes('('+leading.get(node['Index Name'])+' = '))))
+    found.push(relation+' '+type+(node['Index Name']?' '+node['Index Name']:''));
+  for(const child of node.Plans??[])fullReads(child,leading,found);
+  return found;
+}
+async function captured(run:(db:any)=>Promise<unknown>){
+  const statements:string[]=[];
+  const capture={query:async(text:any)=>{statements.push(typeof text==='string'?text:text.text);return{rows:[],rowCount:0};}};
+  await run(capture);
+  return statements;
+}
+
+test('dashboard and billing audit reach history tables through indexes',{skip},async()=>{
+  const pool=new Pool({connectionString:connection!,max:1});
+  try{
+    const statements=[...await captured(db=>listProjects(db,'synthetic-owner',{} as any)),...await captured(db=>auditCreditClient(db))];
+    const leading=new Map<string,string>((await pool.query(`SELECT c.relname,a.attname FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+      JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0] WHERE i.indrelid=ANY($1::regclass[])`,[historyTables])).rows.map(r=>[r.relname,r.attname]));
+    const checked=new Set<string>();
+    await pool.query('BEGIN');await pool.query('SET LOCAL enable_seqscan=off');
+    for(const sql of statements){
+      const plan=(await pool.query('EXPLAIN (GENERIC_PLAN, FORMAT JSON) '+sql)).rows[0]['QUERY PLAN'][0].Plan;
+      for(const table of historyTables)if(sql.includes(table))checked.add(table);
+      assert.deepEqual(fullReads(plan,leading),[],sql.replace(/\s+/g,' ').slice(0,120));
+    }
+    assert.deepEqual([...checked].sort(),historyTables,'the captured statements cover every history table');
+  }finally{await pool.query('ROLLBACK').catch(()=>{});await pool.end();}
 });
