@@ -22,6 +22,7 @@ import { createFileWorkspaceRetention } from './codex-file-retention.js';
 import {runUploadConfirmationOnce,UPLOAD_CONFIRMATION_SMALL_MAX_BYTES,type UploadConfirmationLane} from '@bondbuddy/api/upload-confirmation';
 import {M1_UPLOAD_LIMITS} from '@bondbuddy/contracts';
 import { Pool } from 'pg';
+import { AdmissionPool } from '@bondbuddy/api/pg-admission';
 import { azureBlobs, type PrivateBlobs } from '@bondbuddy/api/data';
 import { forwardLogs, ndjsonFileSink, ndjsonSizeCapFromEnv, type LogSink } from '@bondbuddy/api/log-ops';
 import { releaseMaterialParse, requeueAwaitingOcrParseJobs, type MaterialParseLease } from '@bondbuddy/api/material-jobs';
@@ -609,7 +610,8 @@ if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).
   const kinds = (process.env.BB_WORKER_JOB_KINDS || 'run,parse').split(',').map(kind => kind.trim());
   const runKinds=checkedRunKinds(process.env.BB_WORKER_RUN_KINDS?.split(',').map(kind=>kind.trim()) as RunKind[]|undefined);
   const interactiveSlots=kinds.includes('run')&&runKinds.some(kind=>kind==='qa'||kind==='generation')?intEnv(process.env,'BB_WORKER_INTERACTIVE_SLOTS',1,0,4):0;
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: generalSlots + interactiveSlots + (kinds.includes('run') && kinds.includes('parse') ? parseSlots : 0) + 4 });
+  // A refused connection (max_connections) waits for a slot; failing it consumed run attempts.
+  const pool = new AdmissionPool({ connectionString: process.env.DATABASE_URL, max: generalSlots + interactiveSlots + (kinds.includes('run') && kinds.includes('parse') ? parseSlots : 0) + 4 });
   const blobs = azureBlobs(process.env.AZURE_STORAGE_CONNECTION_STRING);
   const { processOcrMaterial } = await import('./ocr.js');
   const options = workerRuntimeOptionsFromEnv(pool, blobs, process.env, (db, store) => input => processOcrMaterial(db, store, { ...input, purpose: 'source_preflight' }));

@@ -34,6 +34,7 @@ import { registerReadableReview } from './review-readable.js';
 import { Value } from '@sinclair/typebox/value';
 import { ReviewRevisionHandlingSchema, reportingWindow, PROJECT_TASK_COUNTS_CAPABILITY } from '@bondbuddy/contracts';
 import { Pool, type PoolClient } from 'pg';
+import { AdmissionPool } from './pg-admission.js';
 import { GENERATION_ISSUER_MATERIAL_ROLES, M1_UPLOAD_MIME_TYPES, M1_UPLOAD_LIMITS, MARKET_OFFERINGS, openApiDocument, schemas, emptyUpdateDetails, updateDetailsErrors, type GenerationIssuerBindingRef, type ProjectMessageSetRef, type UpdateDetails, type Market, type Offering } from '@bondbuddy/contracts';
 import { assertCanonicalBusinessRunIdle, autoTestExecutionKeyStorage, azureBlobs, canonical, checkedPair, conflict, date, digest, executionKeyStorage, inputDto, material, materialDto, missing, Problem, project, projectDto, publicProblem, putBlobFile, readBlobToFile, run, runDto, transaction, uid, unavailable, verifiedMediaFile, verifiedMediaFileDetailed, type PrivateBlobs } from './data.js';
 import { clearSpoolDirectory, discardSpool, reserveSpool, spoolDirectory, spoolStream, type Spooled } from './upload-spool.js';
@@ -159,7 +160,8 @@ export function createServer(settings: Settings = {}) {
   // Trust only an explicitly configured reverse proxy for client source addresses.
   // Preflight jobs persist request IDs; keep them unique across server restarts.
   const app = Fastify({ logger: false, genReqId: uid, trustProxy: process.env.BB_TRUSTED_PROXY_CIDR ?? false, bodyLimit: MAX_BYTES + 1024, ajv: { customOptions: { removeAdditional: false, coerceTypes: false } } });
-  const pool = settings.pool ?? new Pool({ connectionString: process.env.DATABASE_URL });
+  // Wait briefly for a server slot when Postgres is at max_connections instead of failing the request.
+  const pool = settings.pool ?? new AdmissionPool({ connectionString: process.env.DATABASE_URL });
   // Fastify runs onClose hooks in reverse registration order. Register the
   // owned pool first so in-flight payment/statement reconciliation drains first.
   if(!settings.pool)app.addHook('onClose',async()=>{await pool.end();});

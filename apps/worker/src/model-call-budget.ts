@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { AdmissionPool } from '@bondbuddy/api/pg-admission';
 import { withPerformanceSpan } from '@bondbuddy/api/performance-trace';
 import { randomUUID, createHash } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -97,7 +98,9 @@ export class PgModelCallBudget implements ModelCallBudget {
   private limit = 0;
   constructor(private readonly pool: Pool, private readonly configuredLimit?: number) {
     if (configuredLimit !== undefined && (!Number.isSafeInteger(configuredLimit) || configuredLimit < 1)) throw new Error('Invalid model call concurrency');
-    this.sessions = new Pool({ ...pool.options, max: pool.options.max ?? 10, application_name: 'bondbuddy_model_budget',
+    // Capacity renewals abort the model child on failure; wait out a refused connection
+    // (bounded by connectionTimeoutMillis) rather than cancelling a call over a full server.
+    this.sessions = new AdmissionPool({ ...pool.options, max: pool.options.max ?? 10, application_name: 'bondbuddy_model_budget',
       // Renew every five seconds on the existing connection instead of reopening
       // the database transport each time. Idle connections still retire promptly.
       connectionTimeoutMillis: 5000, query_timeout: pool.options.query_timeout ?? 5000, idleTimeoutMillis: 30000, allowExitOnIdle: true });

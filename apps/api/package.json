@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./performance-trace": {"types":"./dist/performance-trace.d.ts","default":"./dist/performance-trace.js"},
+    "./pg-admission": {"types":"./dist/pg-admission.d.ts","default":"./dist/pg-admission.js"},
     "./execution-capacity": {"types":"./dist/execution-capacity.d.ts","default":"./dist/execution-capacity.js"},
     "./upload-spool": {"types":"./dist/upload-spool.d.ts","default":"./dist/upload-spool.js"},
     "./integrity-billing-evidence": {"types":"./dist/integrity-billing-evidence.d.ts","default":"./dist/integrity-billing-evidence.js"},
