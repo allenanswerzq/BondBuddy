@@ -32,6 +32,7 @@ import { CODEX_EXEC_LOG_MAX_BYTES } from '@bondbuddy/api/exec-logs';
 import type { ProbeJournal } from './deepseek-probe.js';
 
 import {validateModelImage,type ModelImageInput} from './model-image-input.js';
+import { IMAGE_READER_TIMEOUT_MS, authoringImageMode, imageReaderPrompt, startImageReaderServer, type ImageReaderEndpoint, type ImageReaderRequest } from './authoring-image-reader.js';
 import { MODEL_GATEWAY_MODES, MODEL_GATEWAY_MAX_REQUEST_BYTES, formatModelGatewayExecLogSection, modelGatewayRequestLog, startModelGateway, type ModelGateway, type ModelGatewayMode, type ModelGatewayTrace } from './model-gateway.js';
 
 export const CODEX_ADAPTER_VERSION = 'codex-adapter-1';
@@ -360,7 +361,15 @@ function authoringImageBudgetEnv(c: CodexAdapterConfig, o: { cwd: string; contex
   return env;
 }
 
-export function buildCodexArgs(c: CodexAdapterConfig, o: { cwd: string; schemaFile: string | null; ephemeral: boolean; resumeThreadId: string | null; materialDataFile?: string; materialTraceFile?: string; reviewDataFile?: string; reviewTraceFile?: string; fileAuthoring?: boolean; fileRecovery?: boolean; fileCompletion?: boolean; reviewCompletion?: boolean; contextRotation?:boolean; imageFile?: string }): string[] {
+/** The reader endpoint lives beside the workspace, outside what the shell sandbox can read. */
+function imageReaderEnv(o: { cwd: string; fileAuthoring?: boolean; imageReader?: ImageReaderEndpoint }): string[] {
+  if (!o.imageReader) return [];
+  if (!o.fileAuthoring || resolve(o.imageReader.tokenFile) !== resolve(o.cwd, '..', 'image-reader.token') || !isAbsolute(o.imageReader.socket))
+    throw new CodexAdapterError('MODEL_ADAPTER_CONFIG_INVALID');
+  return [`BB_AUTHORING_IMAGE_READER_SOCKET=${JSON.stringify(o.imageReader.socket)}`, `BB_AUTHORING_IMAGE_READER_TOKEN_FILE=${JSON.stringify(o.imageReader.tokenFile)}`];
+}
+
+export function buildCodexArgs(c: CodexAdapterConfig, o: { cwd: string; schemaFile: string | null; ephemeral: boolean; resumeThreadId: string | null; materialDataFile?: string; materialTraceFile?: string; reviewDataFile?: string; reviewTraceFile?: string; fileAuthoring?: boolean; fileRecovery?: boolean; fileCompletion?: boolean; reviewCompletion?: boolean; contextRotation?:boolean; imageFile?: string; imageFiles?: string[]; imageReader?: ImageReaderEndpoint }): string[] {
   if(o.fileCompletion && !o.fileAuthoring)throw new CodexAdapterError('MODEL_ADAPTER_CONFIG_INVALID');
   if(o.reviewCompletion && (!o.fileAuthoring || o.fileCompletion || o.fileRecovery || o.contextRotation))throw new CodexAdapterError('MODEL_ADAPTER_CONFIG_INVALID');
   if (o.materialDataFile && o.reviewDataFile || !!o.reviewDataFile !== !!o.reviewTraceFile) throw new CodexAdapterError('MODEL_ADAPTER_CONFIG_INVALID');
@@ -379,7 +388,9 @@ export function buildCodexArgs(c: CodexAdapterConfig, o: { cwd: string; schemaFi
     for (const setting of [
       `mcp_servers.bb_images.command=${JSON.stringify(process.execPath)}`,
       `mcp_servers.bb_images.args=${JSON.stringify([fileURLToPath(new URL('./authoring-image-tools.js',import.meta.url)),o.cwd,o.contextRotation?'--rotate-context':'--request-budget-only'])}`,
-      `mcp_servers.bb_images.env={${[`BONDBUDDY_WORD_PYTHON=${JSON.stringify(process.env.BONDBUDDY_WORD_PYTHON ?? '/opt/venv/bin/python')}`,...authoringImageBudgetEnv(c,o)].join(',')}}`,
+      `mcp_servers.bb_images.env={${[`BONDBUDDY_WORD_PYTHON=${JSON.stringify(process.env.BONDBUDDY_WORD_PYTHON ?? '/opt/venv/bin/python')}`,...authoringImageBudgetEnv(c,o),...imageReaderEnv(o)].join(',')}}`,
+      // A reader call is a short model turn; the default 60 s MCP timeout is too tight for it.
+      ...(o.imageReader ? ['mcp_servers.bb_images.tool_timeout_sec=300'] : []),
       'mcp_servers.bb_images.enabled_tools=["view_image"]',
       'mcp_servers.bb_images.tools.view_image.approval_mode="writes"',
       'mcp_servers.bb_images.required=true',
@@ -398,6 +409,12 @@ export function buildCodexArgs(c: CodexAdapterConfig, o: { cwd: string; schemaFi
     if(o.fileCompletion)args.push(...fileCompletionArgs());
     if(o.reviewCompletion)args.push(...reviewFileCompletionArgs());
     if(c.credential.kind==='command')args.push('-c','model_catalog_json="/opt/bondbuddy/codex-copilot-file-authoring-model-catalog.json"');
+  }
+  if (o.imageFiles) {
+    if(o.imageFile||o.imageFiles.length<1||o.imageFiles.length>4||o.imageFiles.some((f,i)=>resolve(f)!==resolve(o.cwd,'..',`input-${i+1}.jpg`))
+      ||!o.ephemeral||o.fileAuthoring||o.schemaFile||o.materialDataFile||o.reviewDataFile||c.web_search==='live')throw new CodexAdapterError('MODEL_ADAPTER_CONFIG_INVALID');
+    for(const f of o.imageFiles)args.push('--image',f);
+    if(c.credential.kind==='command')args.push('-c','model_catalog_json="/opt/bondbuddy/codex-image-model-catalog.json"');
   }
   if (o.imageFile) {
     if(resolve(o.imageFile)!==resolve(o.cwd,'..','input.png')||!o.ephemeral||o.fileAuthoring||o.materialDataFile||o.reviewDataFile||c.web_search==='live')throw new CodexAdapterError('MODEL_ADAPTER_CONFIG_INVALID');
@@ -476,6 +493,8 @@ export type CodexProcessResult = {
   /** Set only after the snapshot-capable CLI and its last gateway stream agree. */
   provider_output_limit?: 'max_output_tokens';
   stop: null | 'tool' | 'timeout' | 'cancelled' | 'broken' | 'too_large' | 'spawn_failed' | 'payload_rejected' | 'gateway_failed' | 'context_rotation' | 'deadline_exceeded';
+  /** Image-reader sub-agent calls made for this authoring process (BB_AUTHORING_IMAGE_MODE=subagent). */
+  image_reader?: { calls: number; failed: number; usage: 'none' | 'merged' | 'unmeasured' };
 };
 
 /** One bounded buffer shared by stdout and stderr. Sections keep raw JSONL intact.
@@ -523,7 +542,66 @@ function withLoopbackNoProxy(env: Record<string, string>) {
 // bounded stdout/stderr evidence; it is never logged to the process output.
 // Measure/enforce use a per-process loopback gateway (#994). Only enforce blocks
 // requests; its startup failure must never fall back to an unguarded provider route.
-export async function runCodexProcess(c: CodexAdapterConfig, o: { prompt: string; cwd: string; codexHome: string; home: string; schemaFile: string | null; ephemeral: boolean; resumeThreadId: string | null; materialDataFile?: string; materialTraceFile?: string; reviewDataFile?: string; reviewTraceFile?: string; fileAuthoring?: boolean; fileRecovery?: boolean; fileCompletion?: boolean; reviewCompletion?: boolean; contextRotation?:boolean; deadlineAt?:string; imageFile?: string; signal?: AbortSignal; onEvent?: (event: Record<string, unknown>) => void; onActivity?: (event:Record<string,unknown>)=>void; captureExecLog?: boolean; onBeforeSpawn?: (effectiveTimeoutMs:number, timeoutDeadlineAt:string, deadlineCapped:boolean)=>Promise<void>; onSpawn?: (pid: number) => Promise<void>; trace?: ModelGatewayTrace; gatewayLog?: (line: Record<string, unknown>) => void }): Promise<CodexProcessResult> {
+/** One image-reader call: a fresh, ephemeral, tool-free Codex run that only sees the crops. */
+type CodexProcessOptions = Parameters<typeof runCodexProcessOnce>[1];
+const readerEnvToken = (name: string, pattern: RegExp) => { const v = process.env[name]; return v && pattern.test(v) ? v : undefined; };
+export function addMeasuredUsage(base: ProviderUsage, extra: ProviderUsage[]): ProviderUsage | null {
+  if (base.status !== 'measured' || extra.some(u => u.status !== 'measured')) return null;
+  const sum = (key: 'input_tokens' | 'output_tokens' | 'cached_input_tokens' | 'reasoning_tokens') =>
+    [base, ...extra].reduce((total, u) => total + (u[key] ?? 0), 0);
+  const input = sum('input_tokens'), output = sum('output_tokens');
+  return { status: 'measured', input_tokens: input, output_tokens: output, total_tokens: input + output,
+    cached_input_tokens: base.cached_input_tokens === null && extra.every(u => u.cached_input_tokens === null) ? null : sum('cached_input_tokens'),
+    reasoning_tokens: base.reasoning_tokens === null && extra.every(u => u.reasoning_tokens === null) ? null : sum('reasoning_tokens') };
+}
+export function createAuthoringImageReaderRuntime(c: CodexAdapterConfig, o: CodexProcessOptions) {
+  const readerConfig: CodexAdapterConfig = { ...c, web_search: 'disabled', timeout_ms: Math.min(c.timeout_ms, IMAGE_READER_TIMEOUT_MS),
+    model_id: readerEnvToken('BB_AUTHORING_IMAGE_READER_MODEL', /^[A-Za-z0-9._:/-]{1,100}$/) ?? c.model_id,
+    reasoning_effort: readerEnvToken('BB_AUTHORING_IMAGE_READER_REASONING', /^[a-z]{1,16}$/) ?? c.reasoning_effort };
+  let seq = 0, failed = 0;
+  const usages: ProviderUsage[] = [];
+  const handle = (request: ImageReaderRequest, signal: AbortSignal) => withPerformanceSpan('model.image_reader',
+    { images: request.images.length, model_id: readerConfig.model_id }, async span => {
+    const dir = resolve(o.cwd, '..', `image-reader-${++seq}`);
+    try {
+      const cwd = join(dir, 'cwd'), home = join(dir, 'home'), codexHome = join(dir, 'codex-home');
+      await mkdir(dir, { mode: 0o700 });
+      for (const d of [cwd, home, codexHome]) await mkdir(d, { mode: 0o700 });
+      if (c.credential.kind === 'auth_file') await symlink(c.credential.path, join(codexHome, 'auth.json'));
+      const imageFiles = request.images.map((_, i) => join(dir, `input-${i + 1}.jpg`));
+      for (const [i, image] of request.images.entries()) await writeFile(imageFiles[i]!, Buffer.from(image.data, 'base64'), { mode: 0o600, flag: 'wx' });
+      const r = await runCodexProcessOnce(readerConfig, { prompt: imageReaderPrompt(request), cwd, codexHome, home, schemaFile: null,
+        ephemeral: true, resumeThreadId: null, imageFiles, deadlineAt: o.deadlineAt, trace: o.trace, gatewayLog: o.gatewayLog,
+        signal: o.signal ? AbortSignal.any([o.signal, signal]) : signal });
+      usages.push(r.usage);
+      span.annotate({ result_status: r.stop ?? (r.turn_completed ? 'turn_completed' : 'turn_incomplete'), usage_status: r.usage.status });
+      if (r.stop || !r.turn_completed || r.turn_failed || !r.last_message?.trim())
+        throw Error(r.stop === 'timeout' || r.stop === 'deadline_exceeded' ? 'IMAGE_READER_TIMEOUT' : 'IMAGE_READER_FAILED');
+      return r.last_message;
+    } catch (error) { failed++; throw error; }
+    finally { await rm(dir, { recursive: true, force: true }).catch(() => undefined); }
+  });
+  return { handle,
+    /** Reader tokens join the attempt's usage only when every part was measured. */
+    finish(r: CodexProcessResult) {
+      const merged = usages.length ? addMeasuredUsage(r.usage, usages) : null;
+      if (merged) r.usage = merged;
+      r.image_reader = { calls: seq, failed, usage: !usages.length ? 'none' : merged ? 'merged' : 'unmeasured' };
+    } };
+}
+
+export async function runCodexProcess(c: CodexAdapterConfig, o: CodexProcessOptions): Promise<CodexProcessResult> {
+  if (!o.fileAuthoring || o.imageReader || authoringImageMode() !== 'subagent') return runCodexProcessOnce(c, o);
+  const reader = createAuthoringImageReaderRuntime(c, o);
+  let server: Awaited<ReturnType<typeof startImageReaderServer>>;
+  // Without a reader the authoring call still works with inline, budgeted images.
+  try { server = await startImageReaderServer(resolve(o.cwd, '..'), reader.handle); }
+  catch { return runCodexProcessOnce(c, o); }
+  try { const r = await runCodexProcessOnce(c, { ...o, imageReader: server.endpoint }); reader.finish(r); return r; }
+  finally { await server.close().catch(() => undefined); }
+}
+
+async function runCodexProcessOnce(c: CodexAdapterConfig, o: { prompt: string; cwd: string; codexHome: string; home: string; schemaFile: string | null; ephemeral: boolean; resumeThreadId: string | null; materialDataFile?: string; materialTraceFile?: string; reviewDataFile?: string; reviewTraceFile?: string; fileAuthoring?: boolean; fileRecovery?: boolean; fileCompletion?: boolean; reviewCompletion?: boolean; contextRotation?:boolean; deadlineAt?:string; imageFile?: string; imageFiles?: string[]; imageReader?: ImageReaderEndpoint; signal?: AbortSignal; onEvent?: (event: Record<string, unknown>) => void; onActivity?: (event:Record<string,unknown>)=>void; captureExecLog?: boolean; onBeforeSpawn?: (effectiveTimeoutMs:number, timeoutDeadlineAt:string, deadlineCapped:boolean)=>Promise<void>; onSpawn?: (pid: number) => Promise<void>; trace?: ModelGatewayTrace; gatewayLog?: (line: Record<string, unknown>) => void }): Promise<CodexProcessResult> {
   return withPerformanceSpan('model.exec', { adapter: 'codex_exec', model_id: c.model_id, model_provider: c.model_provider }, async span => {
   if(o.deadlineAt!==undefined&&!isFileAuthoringDeadline(o.deadlineAt))throw new CodexAdapterError('MODEL_ADAPTER_CONFIG_INVALID');
   const env: Record<string, string> = { ...(c.proxy_env ?? {}), PATH: c.path_env, HOME: o.home, CODEX_HOME: o.codexHome, TMPDIR: o.home, LANG: 'C.UTF-8', NO_COLOR: '1' };
