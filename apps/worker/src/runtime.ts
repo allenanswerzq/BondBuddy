@@ -12,7 +12,8 @@ import {assertTaskExecution,initializeTaskExecution,taskNativeProcesses,taskRele
 import {executionTransportFromEnv,type ExecutionTransportHealth} from './execution-node-transport.js';
 import { modelCallConcurrency } from './model-call-budget.js';
 import {withWorkflowHandoffPerformance,reportSpoolHealth} from './workflow-observability.js';
-import { createFileWorkspaceRetention } from './codex-file-retention.js';
+import { createFileWorkspaceRetention, fileAuthoringWorkRoot } from './codex-file-retention.js';
+import { acquireWorkRootOwner, type WorkRootOwner } from './work-root-owner.js';
 // #17 worker runtime process: `node apps/worker/dist/runtime.js` (container entrypoint).
 // General slots claim run and parse jobs through PostgreSQL leases; dedicated parse slots
 // keep uploads moving while long runs occupy every general slot. A sweep loop re-queues paused work
@@ -89,6 +90,8 @@ export type WorkerRuntimeOptions = {
   executionTransport?:ExecutionTransportHealth;
   /** Authoring candidate bytes must be durable before this process can admit more model work or finish. */
   candidateRetention?: { pendingCount(): Promise<number> };
+  /** Single-owner lock for the file-authoring work root, refreshed with the heartbeat. */
+  workRootOwner?: WorkRootOwner;
   /** #79/#16 operator-only platform probe loop (BB_PLATFORM_PROBE_ENABLED=1); absent = never claims probe jobs. */
   platformProbe?: { config: CodexAdapterConfig; pollMs?: number };
   /** M3 discussions use their own leases and never create document runs. */
@@ -134,9 +137,12 @@ export class WorkerRuntime {
   private readonly candidateRetention: NonNullable<WorkerRuntimeOptions['candidateRetention']>;
   private candidateScan?: Promise<number>;
   private candidateInventoryFault = false;
+  /** Another live process refreshed our work-root owner file: never claim into a shared root. */
+  private workRootConflict = false;
+  private claimBlockedReportedAt = 0;
   readonly counters = { run: 0, parse: 0, probe: 0, assistant: 0, idle: 0, sweeps: 0, errors: 0 };
-  private readonly o: Required<Omit<WorkerRuntimeOptions, 'candidateRetention' | 'workflowPhase' | 'executionTransport' | 'parse' | 'logSink' | 'log' | 'platformProbe' | 'reviewAssistant' | 'noHistoryGenerationAdapters' | 'factCandidateProducer' | 'reviewedContextLoader' | 'testRuleCapabilityLoader' | 'factEvidenceReviewGate' | 'stagingRoot' | 'loadGenerationIssuerBinding' | 'produceTargetPeriodCandidates'>>
-    & Pick<WorkerRuntimeOptions, 'workflowPhase' | 'executionTransport' | 'parse' | 'logSink' | 'log' | 'platformProbe' | 'reviewAssistant' | 'reviewedContextLoader' | 'testRuleCapabilityLoader' | 'factEvidenceReviewGate' | 'stagingRoot' | 'loadGenerationIssuerBinding' | 'produceTargetPeriodCandidates'>;
+  private readonly o: Required<Omit<WorkerRuntimeOptions, 'candidateRetention' | 'workRootOwner' | 'workflowPhase' | 'executionTransport' | 'parse' | 'logSink' | 'log' | 'platformProbe' | 'reviewAssistant' | 'noHistoryGenerationAdapters' | 'factCandidateProducer' | 'reviewedContextLoader' | 'testRuleCapabilityLoader' | 'factEvidenceReviewGate' | 'stagingRoot' | 'loadGenerationIssuerBinding' | 'produceTargetPeriodCandidates'>>
+    & Pick<WorkerRuntimeOptions, 'workRootOwner' | 'workflowPhase' | 'executionTransport' | 'parse' | 'logSink' | 'log' | 'platformProbe' | 'reviewAssistant' | 'reviewedContextLoader' | 'testRuleCapabilityLoader' | 'factEvidenceReviewGate' | 'stagingRoot' | 'loadGenerationIssuerBinding' | 'produceTargetPeriodCandidates'>;
 
   constructor(options: WorkerRuntimeOptions) {
     // Parser-only deployments never create authoring workspaces. Their independent
@@ -203,6 +209,7 @@ export class WorkerRuntime {
   private emit(event: Record<string, unknown>) { this.o.log?.({ at: new Date().toISOString(), ...event }); }
 
   private async retainedCandidateCount(): Promise<number> {
+    if (this.workRootConflict) return 1;
     if (this.candidateScan) return this.candidateScan;
     const scan = (async () => {
       try {
@@ -247,7 +254,10 @@ export class WorkerRuntime {
       let worked = false;
       for (let i = 0; i < kinds.length && !this.stopping && !worked; i++) {
         const kind = kinds[(turn + i) % kinds.length];
-        if (kind === 'run' && await this.retainedCandidateCount() !== 0) continue;
+        if (kind === 'run') {
+          const retained = await this.retainedCandidateCount();
+          if (retained !== 0) { this.reportClaimBlocked(retained); continue; }
+        }
         void this.flushRetries();
         const leave=this.enterExecution();if(!leave)break;
         let completedLease:Lease|null=null;
@@ -267,6 +277,9 @@ export class WorkerRuntime {
             : this.o.parse ? await runMaterialParseOnce({ ...this.o.parse, pool: this.o.pool, leaseSeconds: this.o.leaseSeconds,
               onLease: lease => { if (lease) this.parseLeases.set(slot, lease); else this.parseLeases.delete(slot); } }) : 'idle';
           if(needsLeaseRelease(outcome)&&completedLease&&executionNodeForPool(this.o.pool))this.retries.defer(completedLease);
+          // A context rotation parks the job at provider_reconcile. Reconcile it here instead of
+          // waiting for the periodic sweep, so the saved workspace resumes without an idle gap.
+          if(kind==='run'&&outcome==='paused'&&completedLease)await this.recoverPausedNow(slot,completedLease as Lease);
           if (outcome !== 'idle') { worked = true; this.counters[kind]++; this.emit({ slot, kind, outcome }); }
         } catch (error) {
           if(completedLease&&executionNodeForPool(this.o.pool))this.retries.defer(completedLease);
@@ -277,6 +290,23 @@ export class WorkerRuntime {
       turn++;
       if (!worked) { this.counters.idle++; await sleep(this.o.pollMs, this.stopSignal.signal); }
     }
+  }
+
+  /** Same state machine as the sweep; the row locks make a concurrent sweep harmless. */
+  private async recoverPausedNow(slot:number,lease:Lease){
+    try{
+      const recovered=await this.reconcileRun(lease.owner,lease.runId,lease.jobId);
+      if(recovered)this.emit({slot,kind:'run',outcome:'recovery_requeued',run_id:lease.runId});
+    }catch{this.counters.errors++;this.emit({slot,kind:'run',outcome:'recovery_deferred_to_sweep',run_id:lease.runId});}
+  }
+
+  /** A blocked claim used to be silent; a shared work root then looked like an idle worker for hours. */
+  private reportClaimBlocked(retained:number){
+    const now=Date.now();
+    if(now-this.claimBlockedReportedAt<60000)return;
+    this.claimBlockedReportedAt=now;
+    this.emit({kind:'run_claim_blocked',reason:this.workRootConflict?'work_root_shared':this.candidateInventoryFault?'retention_inventory_fault':'retained_attempts',
+      retained,work_root:fileAuthoringWorkRoot(),hint:'Each authoring worker needs its own BB_FILE_AUTHORING_WORK_ROOT; unknown attempt-* directories block all run claims.'});
   }
 
   /** One probe at a time, outside the run/parse slots, so a probe never takes a user job's slot. */
@@ -359,6 +389,13 @@ export class WorkerRuntime {
   private readonly startedAt = new Date();
   /** Upserts this process's heartbeat; a failed write only counts as an error (readiness will show it stale). */
   async heartbeat(stopped = false) {
+    const owner=this.o.workRootOwner;
+    if(owner&&!stopped)try{
+      const state=await owner.refresh();
+      if(state==='conflict'&&!this.workRootConflict)this.emit({kind:'authoring_work_root',outcome:'shared',error:'AUTHORING_WORK_ROOT_SHARED',path:owner.path,
+        hint:'Another live worker owns this file-authoring work root. Give each worker its own BB_FILE_AUTHORING_WORK_ROOT.'});
+      this.workRootConflict=state==='conflict';
+    }catch{this.counters.errors++;}
     try {
       if(executionNodeForPool(this.o.pool)){
         const transport=this.o.executionTransport;
@@ -515,6 +552,7 @@ export class WorkerRuntime {
     for (const lease of this.parseLeases.values()) await releaseMaterialParse(this.o.pool, lease).catch(() => undefined);
     await Promise.all(this.confirmationLoops);
     await this.heartbeat(true);
+    await this.o.workRootOwner?.release().catch(()=>{this.counters.errors++;});
     this.emit({ kind: 'stopped', drained, released: this.runLeases.size + this.parseLeases.size });
   }
 }
@@ -619,6 +657,10 @@ if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).
   await initializeTaskExecution(pool);
   if(options.stagingRoot)await withBackgroundTaskExecution(()=>sweepParseStaging(options.stagingRoot!));
   options.executionTransport=await executionTransportFromEnv(enrollment);
+  // A shared file-authoring root silently stops every other worker from claiming runs.
+  // Refuse to start instead, with the configuration fix in the error message.
+  if (options.kinds?.includes('run')) options.workRootOwner = await acquireWorkRootOwner(fileAuthoringWorkRoot(),
+    { workerId: options.workerId ?? defaultWorkerId(), log: event => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`) });
   const runtime = new WorkerRuntime({ ...options, log: event => process.stdout.write(`${JSON.stringify(event)}\n`) }).start();
   process.stdout.write(`${JSON.stringify({ kind: 'started', kinds: options.kinds, run_kinds: options.runKinds, worker_group: process.env.BB_WORKER_GROUP ?? null, concurrency: options.concurrency, assistant_slots: options.reviewAssistant?.slots ?? 0, model_call_concurrency: modelCallConcurrency(), interactive_slots: interactiveSlots, parse_slots: options.kinds?.includes('run') && options.kinds.includes('parse') ? options.parseSlots : 0, ocr_enabled: options.ocrEnabled, platform_probe: !!options.platformProbe,upload_confirmation:!!options.uploadConfirmationEnabled })}\n`);
   let shuttingDown = false;

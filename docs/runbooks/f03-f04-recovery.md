@@ -4,7 +4,7 @@
 
 ## 发布准备
 
-固定`BB_FILE_AUTHORING_WORK_ROOT=/var/lib/bondbuddy/authoring-work`，宿主同路径RW bind、`create_host_path:false`，保留只读rootfs。受控adapter先建root所有且不可被其他用户写的父目录，叶目录1000:1000/0700，拒symlink且保留旧内容。每节点authoring只运行一个Node进程（可用既有并发槽），不同role/进程不能共享root。bootstrap必须携带authoring-workspace.mjs并通过hash和16KiB门禁。仓库更新不会自动更新现有节点。部署前先只读盘点旧容器原工作目录并备份候选；新持久root为空不能证明旧/tmp或其他旧路径没有待保全文件。旧容器盘点及持久副本核验完成前不得重建或删除。
+固定`BB_FILE_AUTHORING_WORK_ROOT=/var/lib/bondbuddy/authoring-work`，宿主同路径RW bind、`create_host_path:false`，保留只读rootfs。受控adapter先建root所有且不可被其他用户写的父目录，叶目录1000:1000/0700，拒symlink且保留旧内容。每节点authoring只运行一个Node进程（可用既有并发槽），不同role/进程不能共享root。Worker启动时在root旁写`<root>.owner.json`并随心跳刷新；若另一个存活Worker持有同一root（心跳60秒内），启动约75秒后以`AUTHORING_WORK_ROOT_SHARED`退出，运行中发现冲突会停止领取并记录`run_claim_blocked`。多个authoring Worker（含Compose扩容）须各自设置`BB_FILE_AUTHORING_WORK_ROOT`或使用独立卷。bootstrap必须携带authoring-workspace.mjs并通过hash和16KiB门禁。仓库更新不会自动更新现有节点。部署前先只读盘点旧容器原工作目录并备份候选；新持久root为空不能证明旧/tmp或其他旧路径没有待保全文件。旧容器盘点及持久副本核验完成前不得重建或删除。
 
 ## 候选保全待处置
 
