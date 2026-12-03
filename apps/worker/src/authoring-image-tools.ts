@@ -272,7 +272,7 @@ export const runPdfCrop:PdfCropRunner=async(root,item)=>{
   const args=['-s','-B',pdfHelper,item.pdf,'crop','--page',String(item.page),...item.recordIds.flatMap(id=>['--record-id',id]),
     ...(item.clip?['--clip',...item.clip.map(String)]:[]),...(item.language?['--language',item.language]:[])];
   const stdout=await runHelper(args,{cwd:root,env:{...baseEnv(),PYTHONPATH:resolve(helper,'..','..'),PYTHONDONTWRITEBYTECODE:'1',LANG:'C.UTF-8',
-    HOME:join(root,'scratch'),TMPDIR:join(root,'scratch')},timeoutMs:60000,maxReply:64*1024,timeoutCode:'IMAGE_PDF_CROP_TIMEOUT',
+    HOME:join(root,'scratch'),TMPDIR:join(root,'scratch'),...(process.env.TESSDATA_PREFIX?{TESSDATA_PREFIX:process.env.TESSDATA_PREFIX}:{})},timeoutMs:60000,maxReply:64*1024,timeoutCode:'IMAGE_PDF_CROP_TIMEOUT',
     failure:out=>{let code='';try{code=String(JSON.parse(out).error??'');}catch{/* unknown */}
       return Error(/^PDF_[A-Z_]{1,60}$/.test(code)?'IMAGE_'+code:'IMAGE_PDF_CROP_FAILED');}});
   try {

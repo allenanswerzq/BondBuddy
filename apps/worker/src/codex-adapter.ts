@@ -347,6 +347,8 @@ export function codexConfigOverrides(c: CodexAdapterConfig, files = false, recov
 /** Written by this context's model gateway; read by bb_images to budget what the request really carries. */
 export function imageRequestObservationFile(cwd: string) { return resolve(cwd, '..', 'image-request-observation.json'); }
 const boundedEnvInt = (name: string, max: number) => { const n = Number(process.env[name]); return Number.isSafeInteger(n) && n >= 1 && n <= max ? n : undefined; };
+/** Direct PDF crops re-render OCR'd pages; keep a host's non-default tesseract data path. */
+const ocrDataEnv = () => process.env.TESSDATA_PREFIX ? [`TESSDATA_PREFIX=${JSON.stringify(process.env.TESSDATA_PREFIX)}`] : [];
 /** Only a rotating context with a measured, enforced request budget can use the request-based image budget. */
 function authoringImageBudgetEnv(c: CodexAdapterConfig, o: { cwd: string; contextRotation?: boolean }): string[] {
   if (!o.contextRotation) return [];
@@ -388,7 +390,7 @@ export function buildCodexArgs(c: CodexAdapterConfig, o: { cwd: string; schemaFi
     for (const setting of [
       `mcp_servers.bb_images.command=${JSON.stringify(process.execPath)}`,
       `mcp_servers.bb_images.args=${JSON.stringify([fileURLToPath(new URL('./authoring-image-tools.js',import.meta.url)),o.cwd,o.contextRotation?'--rotate-context':'--request-budget-only'])}`,
-      `mcp_servers.bb_images.env={${[`BONDBUDDY_WORD_PYTHON=${JSON.stringify(process.env.BONDBUDDY_WORD_PYTHON ?? '/opt/venv/bin/python')}`,...authoringImageBudgetEnv(c,o),...imageReaderEnv(o)].join(',')}}`,
+      `mcp_servers.bb_images.env={${[`BONDBUDDY_WORD_PYTHON=${JSON.stringify(process.env.BONDBUDDY_WORD_PYTHON ?? '/opt/venv/bin/python')}`,...ocrDataEnv(),...authoringImageBudgetEnv(c,o),...imageReaderEnv(o)].join(',')}}`,
       // A reader call is a short model turn; the default 60 s MCP timeout is too tight for it.
       ...(o.imageReader ? ['mcp_servers.bb_images.tool_timeout_sec=300'] : []),
       'mcp_servers.bb_images.enabled_tools=["view_image"]',
