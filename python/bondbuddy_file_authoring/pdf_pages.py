@@ -26,7 +26,20 @@ MAX_CACHE_BYTES = 16 * 1024 * 1024
 MAX_IMAGE_BYTES = 48 * 1024 * 1024
 # Recovery contexts cap shell tool output at 2048 tokens. Leave space for the
 # CLI's output wrapper so the complete JSON and continuation cursor survive.
-MAX_REPLY_BYTES = 6 * 1024
+# Normal contexts allow 8192 tokens; the host then sets a larger reply so one
+# call returns more records and the agent needs fewer model turns per page.
+DEFAULT_REPLY_BYTES = 6 * 1024
+
+
+def _reply_limit(raw):
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_REPLY_BYTES
+    return value if 4 * 1024 <= value <= 16 * 1024 else DEFAULT_REPLY_BYTES
+
+
+MAX_REPLY_BYTES = _reply_limit(os.environ.get("BB_PDF_PAGES_MAX_REPLY_BYTES"))
 MAX_PAGES = 1500
 MAX_RECORDS = 10000
 FRAGMENT_CHARS = 1000

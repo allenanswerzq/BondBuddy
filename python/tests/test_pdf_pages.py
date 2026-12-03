@@ -435,3 +435,12 @@ class PdfPagesTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReplyLimitTests(unittest.TestCase):
+    def test_host_can_raise_the_reply_limit_only_within_bounds(self):
+        self.assertEqual(pages._reply_limit("12288"), 12288)
+        self.assertEqual(pages._reply_limit("6144"), 6144)
+        for raw in (None, "", "abc", "1024", "65536", "-1"):
+            with self.subTest(raw=raw):
+                self.assertEqual(pages._reply_limit(raw), pages.DEFAULT_REPLY_BYTES)

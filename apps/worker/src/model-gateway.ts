@@ -477,6 +477,8 @@ export type ModelGatewayPayloadRejection = {
   request_bytes: number;
   max_request_bytes: number;
 };
+export type ModelGatewayRequestObservation = { seq: number; started_at: string; request_bytes: number; json_bytes: number | null;
+  image_count: number; image_data_url_bytes: number };
 export type ModelGatewayOptions = {
   upstreamBaseUrl: string;
   proxyEnv?: Record<string, string>;
@@ -484,6 +486,8 @@ export type ModelGatewayOptions = {
   /** Test-only trust anchor for a synthetic TLS upstream; production uses the system store. */
   tlsCa?: string | Buffer;
   onRecord?: (record: ModelGatewayRecord) => void;
+  /** Called once a forwarded request body is analyzed, before its response finishes. */
+  onRequest?: (request: ModelGatewayRequestObservation) => void;
   /** Exactly once after the first enforcement rejection; the gateway remains latched. */
   onPayloadRejected?: (rejection: ModelGatewayPayloadRejection) => void;
   /** Required in enforce mode; applies to both wire bytes and decoded body bytes. */
@@ -665,6 +669,10 @@ export async function startModelGateway(options: ModelGatewayOptions): Promise<M
       upstreamReq.end(body);
       // Analysis runs after the bytes are handed to the upstream socket.
       try { record.request = analyzeModelRequest(body, encoding); } catch { record.request = null; }
+      if (options.onRequest && record.request?.analysis === 'parsed') try {
+        options.onRequest({ seq: record.seq, started_at: record.started_at, request_bytes: received, json_bytes: record.request.json_bytes,
+          image_count: record.request.image_count, image_data_url_bytes: record.request.image_data_url_bytes });
+      } catch { /* observers cannot affect forwarding */ }
     });
   };
 

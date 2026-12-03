@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { callAuthoringImageTool, authoringImageToolDefinitions, authoringImageToolDefinitionsFor, createAuthoringImageBudget,
-  AUTHORING_IMAGE_HISTORY_MAX_BYTES, AUTHORING_IMAGE_MAX_BYTES } from './authoring-image-tools.js';
+  AUTHORING_IMAGE_HISTORY_MAX_BYTES, AUTHORING_IMAGE_MAX_BYTES, AUTHORING_IMAGE_MAX_BATCH, AUTHORING_IMAGE_SKIPPED_SIGNAL, createMeasuredImageBudget,
+  imageBudgetFromEnv, type ImageRequestObservation, type PdfCropRunner, type PdfItem } from './authoring-image-tools.js';
 import { AUTHORING_IMAGE_BUDGET_SIGNAL } from './authoring-image-tools.js';
 
 const fakePreview={mime_type:'image/jpeg' as const,data:'/9j/',byte_size:2,source_width:200,source_height:100,
@@ -127,3 +128,123 @@ test('nonrecoverable file routes can read four bounded images without the low ro
   assert.doesNotMatch(authoringImageToolDefinitionsFor(false)[0].description,/exhaustion asks the host/);
   assert.match(authoringImageToolDefinitionsFor(true)[0].description,/exhaustion asks the host/);
 }));
+
+
+// ---- measured budget, batches and PDF record crops
+
+test('measured image budget follows the real request: compaction frees space, pending images still count',()=>{
+  let observed:ImageRequestObservation|null={seq:1,started_at_ms:1000,request_bytes:200_000,image_bytes:0};
+  let clock=2000;
+  const budget=createMeasuredImageBudget({observe:()=>observed,requestMaxBytes:2*1024*1024,imageMaxBytes:400_000,now:()=>clock});
+  assert.equal(budget.mode!(),'measured');
+  assert.equal(budget.capacity!(),400_000);
+  assert.equal(budget.consume(150_000),true,'first image fits');
+  assert.equal(budget.consume(150_000),true,'second image fits while still pending');
+  assert.equal(budget.consume(150_000),false,'pending images count before the next request is observed');
+  assert.equal(budget.exhausted(),true,'rotate policy latches');
+  const fresh=createMeasuredImageBudget({observe:()=>observed,requestMaxBytes:2*1024*1024,imageMaxBytes:400_000,now:()=>clock});
+  assert.equal(fresh.consume(300_000),true);
+  // The next request carries the image; later compaction drops it from history.
+  clock=3000;observed={seq:2,started_at_ms:2500,request_bytes:500_000,image_bytes:300_000};
+  assert.equal(fresh.remaining(),100_000);
+  observed={seq:3,started_at_ms:2600,request_bytes:220_000,image_bytes:0};
+  assert.equal(fresh.remaining(),400_000,'images removed by compaction no longer use the budget');
+  assert.equal(fresh.consume(350_000),true);
+});
+
+test('measured image budget also keeps the whole request under its HTTP share',()=>{
+  const observed={seq:1,started_at_ms:0,request_bytes:1_500_000,image_bytes:0};
+  const budget=createMeasuredImageBudget({observe:()=>observed,requestMaxBytes:2*1024*1024,imageMaxBytes:1024*1024,now:()=>10});
+  assert.equal(budget.remaining(),Math.floor(2*1024*1024*0.75)-1_500_000);
+  assert.equal(budget.consume(100_000),false);
+});
+
+test('without a request observation the measured budget keeps the cumulative guard',()=>{
+  const budget=createMeasuredImageBudget({observe:()=>null,requestMaxBytes:2*1024*1024});
+  assert.equal(budget.mode!(),'legacy');
+  assert.equal(budget.consume(AUTHORING_IMAGE_HISTORY_MAX_BYTES),true);
+  assert.equal(budget.consume(1),false);
+});
+
+test('skip policy returns a text notice without the rotation signal and does not latch',()=>fixture(async root=>{
+  await writeFile(join(root,'scratch','a.png'),'synthetic source');
+  let observed={seq:1,started_at_ms:0,request_bytes:10,image_bytes:0};
+  const budget=createMeasuredImageBudget({observe:()=>observed,requestMaxBytes:2*1024*1024,imageMaxBytes:100,policy:'skip',now:()=>5});
+  const big={...fakePreview,data:Buffer.alloc(40,1).toString('base64'),byte_size:40};
+  const first=await callAuthoringImageTool(root,'view_image',{path:'scratch/a.png'},async()=>big,budget);
+  assert.equal(first.content.filter(item=>item.type==='image').length,1);
+  const skipped=await callAuthoringImageTool(root,'view_image',{path:'scratch/a.png'},async()=>big,budget);
+  const text=(skipped.content[0] as {text:string}).text;
+  assert.ok(text.startsWith(AUTHORING_IMAGE_SKIPPED_SIGNAL+'.'));
+  assert.equal(text.includes(AUTHORING_IMAGE_BUDGET_SIGNAL),false,'skip never asks the host to rotate');
+  assert.equal(budget.exhausted(),false);
+  observed={seq:2,started_at_ms:10,request_bytes:10,image_bytes:0};
+  const later=await callAuthoringImageTool(root,'view_image',{path:'scratch/a.png'},async()=>big,budget);
+  assert.equal(later.content.filter(item=>item.type==='image').length,1,'after compaction the context can view images again');
+}));
+
+test('one call can return a batch of up to four regions and spends the budget once',()=>fixture(async root=>{
+  await writeFile(join(root,'scratch','a.png'),'synthetic source');
+  const budget=createAuthoringImageBudget();let renders=0;
+  const items=[0,1,2,3].map(n=>({path:'scratch/a.png',crop:[n,0,10,10]}));
+  const result=await callAuthoringImageTool(root,'view_image',{items},async(_b,crop)=>{renders++;return {...fakePreview,region:crop!};},budget);
+  assert.equal(renders,4);
+  assert.equal(result.content.filter(item=>item.type==='image').length,4);
+  const meta=JSON.parse((result.content[0] as {text:string}).text);
+  assert.deepEqual(meta.images.map((m:{region:number[]})=>m.region[0]),[0,1,2,3]);
+  assert.equal(budget.remaining(),AUTHORING_IMAGE_HISTORY_MAX_BYTES-4*Buffer.byteLength('data:image/jpeg;base64,/9j/'));
+  const render=async()=>{throw Error('renderer must not run');};
+  await assert.rejects(callAuthoringImageTool(root,'view_image',{items:[...items,items[0]]},render),/IMAGE_BATCH_INVALID/);
+  await assert.rejects(callAuthoringImageTool(root,'view_image',{items:[]},render),/IMAGE_BATCH_INVALID/);
+  await assert.rejects(callAuthoringImageTool(root,'view_image',{items,path:'scratch/a.png'},render),/IMAGE_BATCH_INVALID/);
+  assert.equal(authoringImageToolDefinitions[0].inputSchema.properties.items.maxItems,AUTHORING_IMAGE_MAX_BATCH);
+}));
+
+test('a batch that could not fit even a fresh context fails instead of rotating forever',()=>fixture(async root=>{
+  await writeFile(join(root,'scratch','a.png'),'synthetic source');
+  const budget=createMeasuredImageBudget({observe:()=>({seq:1,started_at_ms:0,request_bytes:0,image_bytes:0}),requestMaxBytes:2*1024*1024,imageMaxBytes:100});
+  const big={...fakePreview,data:Buffer.alloc(90,1).toString('base64'),byte_size:90};
+  await assert.rejects(callAuthoringImageTool(root,'view_image',{items:[{path:'scratch/a.png'},{path:'scratch/a.png'}]},async()=>big,budget),/IMAGE_BATCH_TOO_LARGE_USE_FEWER_CROPS/);
+  assert.equal(budget.exhausted(),false);
+}));
+
+test('PDF record items crop through the host helper and are checked against its digest',()=>fixture(async root=>{
+  await writeFile(join(root,'materials','m1.pdf'),'%PDF synthetic');
+  await mkdir(join(root,'scratch','pdf-crops'));
+  const crop=join(root,'scratch','pdf-crops','current.png');
+  const calls:PdfItem[]=[];
+  const pdfCrop:PdfCropRunner=async(_root,item)=>{
+    calls.push(item);const bytes=Buffer.from('cells '+item.recordIds.join(','));await writeFile(crop,bytes);
+    return {path:'scratch/pdf-crops/current.png',crop_sha256:createHash('sha256').update(bytes).digest('hex'),page:item.page,record_ids:item.recordIds,bbox:[1,2,3,4]};
+  };
+  const result=await callAuthoringImageTool(root,'view_image',{items:[{pdf:'materials/m1.pdf',page:5,record_ids:['p5-r17','p5-r19']},
+    {pdf:'materials/m1.pdf',page:5,record_ids:['p5-r2'],clip:[0,0,10,10]}]},async()=>fakePreview,createAuthoringImageBudget(),pdfCrop);
+  assert.deepEqual(calls.map(c=>c.recordIds),[['p5-r17','p5-r19'],['p5-r2']]);
+  assert.deepEqual(calls[1]!.clip,[0,0,10,10]);
+  const meta=JSON.parse((result.content[0] as {text:string}).text);
+  assert.deepEqual(meta.images.map((m:{record_ids:string[]})=>m.record_ids),[['p5-r17','p5-r19'],['p5-r2']]);
+  assert.equal(meta.images[0].pdf,'materials/m1.pdf');
+  const tampered:PdfCropRunner=async(r,item)=>{const v=await pdfCrop(r,item);await writeFile(crop,'other pixels');return v;};
+  await assert.rejects(callAuthoringImageTool(root,'view_image',{pdf:'materials/m1.pdf',page:5,record_ids:['p5-r1']},async()=>fakePreview,createAuthoringImageBudget(),tampered),/IMAGE_SOURCE_CHANGED/);
+  const never:PdfCropRunner=async()=>{throw Error('crop must not run');};
+  for(const args of [{pdf:'scratch/m1.pdf',page:5,record_ids:['p5-r1']},{pdf:'materials/../m1.pdf',page:5,record_ids:['p5-r1']},
+    {pdf:'materials/m1.pdf',page:5,record_ids:['p6-r1']},{pdf:'materials/m1.pdf',page:0,record_ids:['p0-r1']},
+    {pdf:'materials/m1.pdf',page:5,record_ids:[]},{pdf:'materials/m1.pdf',page:5,record_ids:['p5-r1'],path:'scratch/a.png'},
+    {pdf:'materials/m1.pdf',page:5,record_ids:['p5-r1'],clip:[5,5,5,9]},{path:'scratch/a.png',page:5}])
+    await assert.rejects(callAuthoringImageTool(root,'view_image',args,async()=>fakePreview,createAuthoringImageBudget(),never),/IMAGE_PDF_REQUEST_INVALID/);
+}));
+
+test('the image server reads its measured budget from the adapter env',()=>{
+  const saved={...process.env};
+  try{
+    process.env.BB_AUTHORING_IMAGE_OBSERVATION_FILE='/nonexistent/observation.json';
+    process.env.BB_AUTHORING_MODEL_MAX_REQUEST_BYTES=String(2*1024*1024);
+    process.env.BB_AUTHORING_IMAGE_BUDGET_POLICY='skip';
+    const budget=imageBudgetFromEnv(true);
+    assert.equal(budget.policy,'skip');
+    assert.equal(budget.mode!(),'legacy','a missing observation keeps the cumulative guard');
+    assert.equal(imageBudgetFromEnv(false).remaining(),null,'non-rotating routes keep no cumulative limit');
+    process.env.BB_AUTHORING_IMAGE_BUDGET_POLICY='drop';
+    assert.throws(()=>imageBudgetFromEnv(true),/IMAGE_BUDGET_CONFIG_INVALID/);
+  }finally{for(const k of Object.keys(process.env))if(!(k in saved))delete process.env[k];Object.assign(process.env,saved);}
+});

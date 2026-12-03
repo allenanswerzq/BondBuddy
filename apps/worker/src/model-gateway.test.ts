@@ -9,7 +9,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync, deflateSync, brotliCompressSync } from 'node:zlib';
-import { analyzeModelRequest, formatModelGatewayExecLogSection, imageDimensions, modelGatewayRequestLog, selectModelGatewayProxy, startModelGateway, ModelGatewayResponseMeter, MODEL_GATEWAY_EXEC_LOG_MARKER, MODEL_GATEWAY_LARGE_REQUEST_BYTES, type ModelGatewayRecord, type ModelGatewayPayloadRejection } from './model-gateway.js';
+import { analyzeModelRequest, formatModelGatewayExecLogSection, imageDimensions, modelGatewayRequestLog, selectModelGatewayProxy, startModelGateway, ModelGatewayResponseMeter, MODEL_GATEWAY_EXEC_LOG_MARKER, MODEL_GATEWAY_LARGE_REQUEST_BYTES, type ModelGatewayRecord, type ModelGatewayPayloadRejection, type ModelGatewayRequestObservation } from './model-gateway.js';
 import { createCodexExecLogCapture, loadCodexAdapterConfig, runCodexProcess, DEFAULT_DISABLED_FEATURES, type CodexAdapterConfig } from './codex-adapter.js';
 
 const SECRET = 'SYNTHETIC-PRIVATE-CONTENT-7f3a';
@@ -626,3 +626,22 @@ test('a gateway start failure falls back to the direct provider route and is log
   assert.match(failing.exec_log!.bytes.toString(), /base=http:\/\/127\.0\.0\.1:\d+\/\?bad=query/, 'child used the configured provider URL directly');
 });
 
+
+
+test('onRequest reports the image bytes a forwarded request actually carries, before its response finishes', async t => {
+  const upstream = createServer(async (req, res) => { await collect(req); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });
+  const port = await listen(upstream);
+  const seen: ModelGatewayRequestObservation[] = [];
+  const gateway = await startModelGateway({ upstreamBaseUrl: 'http://127.0.0.1:' + port, mode: 'enforce', maxRequestBytes: 2 * 1024 * 1024,
+    onRequest: request => { seen.push(request); throw Error('observer failures never affect forwarding'); } });
+  t.after(async () => { await gateway.close(); await closeServer(upstream); });
+  const withImages = Buffer.from(JSON.stringify(responsesBody(true)));
+  assert.equal((await post(gateway.baseUrl + '/responses', withImages)).status, 200);
+  assert.equal((await post(gateway.baseUrl + '/responses', Buffer.from(JSON.stringify(responsesBody(false))))).status, 200);
+  assert.equal(seen.length, 2);
+  const expected = Buffer.byteLength(dataUrl('image/png', png(1333, 1888))) + Buffer.byteLength(dataUrl('image/jpeg', jpeg(1542, 2184)));
+  assert.equal(seen[0]!.image_data_url_bytes, expected);
+  assert.equal(seen[0]!.request_bytes, withImages.length);
+  assert.equal(seen[1]!.image_data_url_bytes, 0, 'a compacted history without images reports zero');
+  assert.ok(seen[1]!.seq > seen[0]!.seq);
+});

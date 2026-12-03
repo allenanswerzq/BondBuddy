@@ -14,7 +14,7 @@ import { assertCodexConfig, buildCodexArgs, classifyCodexResult, composeContaine
 import { historicalGenerationSchema } from './historical-generation-schema.js';
 import { MemoryCodexJournal } from './codex-memory-journal.js';
 import { ModelResultStoreFailure } from './durable-probe-journal.js';
-import { FILE_WORKSPACE_CONTINUATION_INSTRUCTIONS, FILE_WORKSPACE_COMPACT_PROMPT } from './codex-adapter.js';
+import { FILE_WORKSPACE_CONTINUATION_INSTRUCTIONS, FILE_WORKSPACE_COMPACT_PROMPT, imageRequestObservationFile } from './codex-adapter.js';
 import { PerformanceTraceRuntime, type PerformanceSpanRecord } from '@bondbuddy/api/performance-trace';
 
 const fake = fileURLToPath(new URL('../test-fixtures/codex/fake-codex.mjs', import.meta.url));
@@ -481,6 +481,20 @@ test('review and other file workspaces retain their contract without authoring-o
   }
 });
 
+test('rotating authoring passes the measured image budget to bb_images; other routes keep the cumulative guard', () => {
+  const config = { ...loadCodexAdapterConfig({}), model_gateway: 'enforce' as const, model_max_request_bytes: 2 * 1024 * 1024 };
+  const env = (contextRotation: boolean, c: CodexAdapterConfig = config) => buildCodexArgs(c, { cwd: '/synthetic/attempt/work', schemaFile: null, ephemeral: true,
+    resumeThreadId: null, fileAuthoring: true, contextRotation }).find(value => value.startsWith('mcp_servers.bb_images.env='))!;
+  const rotating = env(true);
+  assert.ok(rotating.includes(`BB_AUTHORING_IMAGE_OBSERVATION_FILE=${JSON.stringify(imageRequestObservationFile('/synthetic/attempt/work'))}`));
+  assert.equal(imageRequestObservationFile('/synthetic/attempt/work'), '/synthetic/attempt/image-request-observation.json', 'outside the agent-writable workspace');
+  assert.ok(rotating.includes('BB_AUTHORING_MODEL_MAX_REQUEST_BYTES="2097152"'));
+  assert.ok(rotating.includes('BB_AUTHORING_IMAGE_BUDGET_POLICY="rotate"'));
+  assert.doesNotMatch(env(false), /BB_AUTHORING_IMAGE/);
+  const { model_gateway: _gateway, model_max_request_bytes: _budget, ...unmeasured } = config;
+  assert.doesNotMatch(env(true, unmeasured as CodexAdapterConfig), /OBSERVATION_FILE/);
+});
+
 test('file authoring and recovery retain the same 128k compaction headroom with bounded tools', () => {
   const config = loadCodexAdapterConfig({});
   for (const recovery of [false, true]) {
@@ -495,7 +509,8 @@ test('file authoring and recovery retain the same 128k compaction headroom with 
     assert.ok(args.includes('mcp_servers.bb_continuation.tools.checkpoint.approval_mode="approve"'));
     assert.ok(args.includes('mcp_servers.bb_continuation.required=true'));
     assert.ok(args.includes('model_auto_compact_token_limit=128000'));
-    assert.ok(args.includes(`tool_output_token_limit=${recovery ? 2048 : 4096}`));
+    assert.ok(args.includes(`tool_output_token_limit=${recovery ? 2048 : 8192}`));
+    assert.ok(args.some(value => value.includes(`BB_PDF_PAGES_MAX_REPLY_BYTES="${recovery ? 6144 : 12288}"`)), 'pdf_pages replies stay inside the tool output limit');
     assert.ok(args.includes(`developer_instructions=${JSON.stringify(FILE_AUTHORING_CONTINUATION_INSTRUCTIONS)}`), 'runtime continuation applies even when the original prompt is already pinned');
     assert.ok(args.includes(`compact_prompt=${JSON.stringify(FILE_AUTHORING_COMPACT_PROMPT)}`));
     assert.ok(args.includes('--ephemeral'));
